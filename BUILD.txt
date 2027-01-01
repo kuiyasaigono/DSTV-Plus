@@ -1,0 +1,49 @@
+DS-TV AV 1.17  |  Public build
+
+通常はGitHub Releasesの導入セットを使用してください。
+この手順はソースからCIAを作成したい開発者向けです。
+
+■ 必要なもの
+・Windows、PowerShell、Python 3.10以上（試験環境は3.12）
+・devkitProのdevkitARM、Calico、libnds、libfat、ndstool（試験環境は2.3.1）
+・Project_CTRのmakerom（-srl対応。試験環境は0.19.0）
+・Pillow、NumPy。python -m pip install -r requirements.txt で導入できます。
+・自分のDSテレビのUNSJ01 rev.0ファイル。リポジトリの外に置いてください。
+・字幕用のNoto Sans JP。既定は C:\Windows\Fonts\NotoSansJP-VF.ttf です。
+  場所が違う場合は $env:DSTV_JP にフォントファイルの絶対パスを指定します。
+
+■ PowerShellでの実行例
+リポジトリのルートで実行します。パスは自分の環境に合わせてください。
+
+$env:DSTV_CARD = (Resolve-Path -LiteralPath 'D:\private\DS-TV_UNSJ01_00.nds').Path
+.\build.ps1 -DevkitPro C:\devkitPro -Python python.exe -Makerom 'D:\tools\makerom.exe'
+python verify.py
+python tools/package_tool.py
+python prepare.py --check .\build\AV117.BIN
+
+ビルド時にファイルを生成するため、入力ファイルには絶対パスを指定します。
+Pythonの最適化モード（-O）では検証を実行しないでください。
+
+■ 出力
+build/DSTV-AV.cia          公開用CIA。素材は起動時にSDから読み込みます。
+build/DSTV-Prepare-1.17.pyz  変換ツール。Python、Pillow、NumPyは別途必要です。
+build/AV117.BIN            自分のSDの /DSTV/ に置く個人用データです。
+
+build/ 内には変換中の画像、音声、文字、生成ヘッダーなどが含まれます。
+フォルダー全体を共有しないでください。配布候補は公開版CIAとコードのみのpyzです。
+ローカルのROM、AV117.BIN、録画、チャンネル履歴はGit管理の対象外です。
+
+■ 仕組み
+tools/card_pack.py が素材を固定長の配列に変換します。
+アプリは source/cardpack.inc の read_pack() でファイル識別子、サイズ、CRC、
+レイアウトを確認してから画面と受信機を初期化します。CRCは破損検知用です。
+第三者から受け取った素材は使わず、自分で変換したデータを使ってください。
+浮動小数点によって変わり得る音声サンプルは全体CRCで検査し、
+オフセットやその他のデータはレイアウトCRCでも検査します。
+素材内のポインターや実行コードを読み込む処理はありません。
+画面表示と再生に使うデータは起動時にメモリへ読み込みます。
+字幕表示用のNoto Sans JP字形とそのライセンス表記はCIAに組み込みます。
+
+tools/layout.json は公開用ツールとCIAが共有する互換性情報です。
+レイアウトを変更する場合は新しいバージョンとファイル名を用意してください。
+タイトルIDは 000480044856384A、SRLリビジョンは17、インストーラー表示は17.0.0です。

@@ -1,0 +1,15 @@
+DS-TV AV 1.17  公開版
+
+1. ZIPの中身をすべて展開します。Python 3.12を推奨します。
+2. 自分のDSテレビの .nds（UNSJ01 rev.0）を Prepare.cmd にドロップします。
+   Pillow と NumPy がない場合は、Yでこのフォルダー専用に導入できます。
+3. 完了したら、SDフォルダーの中にできた DSTV を本体SDの一番上にコピーします。
+   確認するファイルは SD:/DSTV/AV117.BIN です。ROMをコピーする必要はありません。
+4. DSTV-AV-v1.17-public.cia を本体SDにコピーし、FBIなどでインストールします。
+5. 本体の電源が切れた状態で純正のDSテレビを挿入します。
+   起動画面でXを押して受信地域を選択します。
+
+CIAだけでは起動できません。個人用のAV117.BINは手元で保管してください。
+操作はguide.txt、詳細はREADME.mdを参照してください。
+
+https://github.com/kuiyasaigono/DS-TV-AV/releases/tag/v1.17
