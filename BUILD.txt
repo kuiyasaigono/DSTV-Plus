@@ -1,4 +1,4 @@
-DS-TV AV 1.17  |  Public build
+DSTV+ 1.17  |  Public build
 
 通常はGitHub Releasesの導入セットを使用してください。
 この手順はソースからCIAを作成したい開発者向けです。
@@ -25,7 +25,7 @@ python prepare.py --check .\build\AV117.BIN
 Pythonの最適化モード（-O）では検証を実行しないでください。
 
 ■ 出力
-build/DSTV-AV.cia          公開用CIA。素材は起動時にSDから読み込みます。
+build/DSTV-Plus.cia          公開用CIA。素材は起動時にSDから読み込みます。
 build/DSTV-Prepare-1.17.pyz  変換ツール。Python、Pillow、NumPyは別途必要です。
 build/AV117.BIN            自分のSDの /DSTV/ に置く個人用データです。
 

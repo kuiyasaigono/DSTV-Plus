@@ -1,4 +1,4 @@
-"""DS-TV AV v1.17: offline SD pack builder and file checker."""
+"""DSTV+ v1.17: offline SD pack builder and file checker."""
 import argparse
 import json
 import os
@@ -73,7 +73,7 @@ def main():
     args=ap.parse_args()
     if args.check:
         verify_file(args.check)
-        print('OK  DS-TV AV 1.17  /  AV117.BIN')
+        print('OK  DSTV+ 1.17  /  AV117.BIN')
         return
     need(__debug__, '通常モードの Python を使用してください。')
     if sys.byteorder!='little':
@@ -86,7 +86,7 @@ def main():
     target=args.out.expanduser().resolve()/'DSTV'/'AV117.BIN'
     need(not target.is_symlink() and not target.parent.is_symlink(),'リンク先への書き込みを中止しました。')
     need(src!=target,'別の保存先を指定してください。')
-    print('DS-TV AV 1.17   素材を変換しています…',flush=True)
+    print('DSTV+ 1.17   素材を変換しています…',flush=True)
     data=convert(src)
     target.parent.mkdir(parents=True,exist_ok=True)
     if target.exists():

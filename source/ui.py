@@ -50,8 +50,11 @@ def logo(x,y):
 
 panel(32,32,dark)
 logo(4,5)
-d.ellipse((18,18,30,30),fill=dark)
-d.ellipse((20,20,28,28),fill='#ff655e')
+# A white plus in the TV badge, drawn at the native 32 x 32 resolution.
+d.ellipse((16,16,31,31),fill=dark)
+d.ellipse((18,18,30,30),fill='#ef493e')
+d.rectangle((23,20,25,28),fill=white)
+d.rectangle((20,23,28,25),fill=white)
 icon=im.quantize(colors=15,dither=Image.Dither.NONE)
 # Index 0 is transparent. Reserve it for the rounded corners.
 idx=Image.new('P',(32,32))

@@ -668,7 +668,7 @@ void render(const Report *r){
    unsigned total,now,next;
    guide_total(&total,&now,&next);
    snprintf(s,sizeof(s),"番組表 %u局   現在 %u   次 %u",total,now,next);mid(128,152,MINT,s);
-  }else mid(128,152,MINT,"ＡＶ 1.17  Ｌ 番組表の取得");
+  }else mid(128,152,MINT,"DSTV+ 1.17  Ｌ 番組表の取得");
   if(saveIssue)strcpy(s,"地域設定を保存できません");
   else if(cacheIssue)strcpy(s,"番組表を保存できません");
   else if(r->saved && r->number && r->areaMs)snprintf(s,sizeof(s),"AV%06u.LOG   %u.%u 秒",r->number,r->areaMs/1000,r->areaMs/100%10);
@@ -864,11 +864,11 @@ static void library(void){
 #include "startup.inc"
 static int setup_help(enum PackStatus result,bool sd){
  consoleDemoInit();
- iprintf("\n  DS-TV AV 1.17\n  ---------------------------\n\n");
+ iprintf("\n  DSTV+ 1.17\n  ---------------------------\n\n");
  if(!sd)iprintf("  Cannot mount the 3DS SD.\n  TWL mode and SD required.\n");
  else{
   static const char *const why[]={"OK","File not found","Cannot read file","Wrong version","File damaged","Incompatible card data"};
-  iprintf("  %s\n\n  On a PC, run prepare.py\n  with your own DS TV dump.\n\n  Copy the generated file to\n  /DSTV/AV117.BIN\n  on your 3DS SD card.\n",why[result]);
+  iprintf("  %s\n\n  On a PC, run Prepare.cmd\n  with your own DS TV dump.\n\n  Copy the generated file to\n  /DSTV/AV117.BIN\n  on your 3DS SD card.\n",why[result]);
  }
  iprintf("\n  B / START: Exit\n");
  while(pmMainLoop()){threadWaitForVBlank();scanKeys();if(keysDown()&(KEY_B|KEY_START))break;}

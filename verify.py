@@ -2,8 +2,8 @@
 from pathlib import Path
 from hashlib import sha256
 from struct import unpack_from
-data=Path('build/DSTV-AV.cia').read_bytes()
-srl=Path('build/DSTV-AV.srl').read_bytes()
+data=Path('build/DSTV-Plus.cia').read_bytes()
+srl=Path('build/DSTV-Plus.srl').read_bytes()
 def align(x):
     return (x+63)&~63
 def crc16(buf):
@@ -30,13 +30,20 @@ assert unpack_from('<I',srl,0x1b4)[0]==0x128
 assert crc16(srl[:350])==unpack_from('<H',srl,350)[0]
 banner=unpack_from('<I',srl,0x68)[0]
 assert crc16(srl[banner+0x20:banner+0x840])==unpack_from('<H',srl,banner+2)[0]
-assert b'DS-TV AV 1.17' in srl and b'sd:/DSTVLOG/' in srl
+assert b'DSTV+ 1.17' in srl and b'sd:/DSTVLOG/' in srl
 assert b'READY_TRACE stage=' in srl and b'AV_SUMMARY ch=' in srl
 assert all(x in srl for x in (b'LIVE ch=',b'PLAY_END reason=',b'PLAY_BEGIN ch=',b'PLAYBACK_STOPPED'))
 assert all(x in srl for x in (b'BUFFER_BEGIN',b'BUFFER_END',b'v_gap_us=',b'a_gap_us=',b'PREROLL ch=',b'HANDOFF ch=',b'PHASE_FIX ch=',b'AUDIO_STATS ch='))
 assert all(x in srl for x in (b'CC_REPLY ch=',b'CC_MODE ch=',b'CC_SUSPEND ch=',b'CC_END ch=',b'SIL OPEN FONT LICENSE'))
 assert all(x in srl for x in (b'sd:/DSTVREC/',b'REC_BEGIN ch=',b'REC_END ch=',b'REC_FILE ch='))
-assert 'Live TV 1.17'.encode('utf-16-le') in srl
+assert srl[:12].rstrip(b'\0') == b'DSTVPLUS'
+assert unpack_from('<H',srl,banner)[0] == 1
+for language in range(6):
+    pos = banner + 0x240 + 256 * language
+    label = srl[pos:pos+256].decode('utf-16-le').rstrip('\0')
+    assert label == 'DSTV+\nLive TV 1.17\nHomebrew', (language, label)
+assert b'DSTV+ 1.17 TWL' in srl and b'DSTV+ 1.17 REPLAY_OPEN' in srl
+assert b' DS-TV AV ' in srl and b' DSTV+ ' in srl   # scan history in both formats
 assert all(x in srl for x in (b'SYNC_BEGIN ch=',b'SYNC_SET ch=',b'SYNC_END ch=',b'REC_IO ch=',b'SD_PREP ',b'I420'))
 assert all(x in srl for x in (b'QUICK_READY ',b'PLAY_READY ',b'EPG113.DAT',b'AREA_BEGIN ',b'AREA_END ',b'AREA_CH ',b'EPG_END ',b'REPLAY_END ',b'REPLAY_OPEN '))
 assert all(x in srl for x in (b'TV112R',b'TV113A',b'TV114M',b'AREA_PLAN ',b'AREA_EARLY ',b'AREA_TIME '))

@@ -1,10 +1,12 @@
-# DS-TV AV 1.17
+# DSTV+
 
 純正の「DSテレビ」を3DSに挿して、ワンセグを視聴・録画する非公式のホームブリューです。上画面で放送を見ながら、下画面のリモコンで選局、字幕の切り替え、番組表の確認ができます。録画した番組もアプリから再生できます。
 
-**[導入セットをダウンロード（ZIP）](https://github.com/kuiyasaigono/DS-TV-AV/releases/download/v1.17/DSTV-AV-v1.17-kit.zip)**　·　[リリース一覧](https://github.com/kuiyasaigono/DS-TV-AV/releases)　·　[操作ガイド](guide.txt)　·　[ソースからのビルド](BUILD.txt)
+**[v1.17 導入セットをダウンロード（ZIP）](https://github.com/kuiyasaigono/DSTV-Plus/releases/download/v1.17-plus/DSTV-Plus-v1.17-kit.zip)**　·　[リリース一覧](https://github.com/kuiyasaigono/DSTV-Plus/releases)　·　[操作ガイド](guide.txt)　·　[ソースからのビルド](BUILD.txt)
 
 > **初めて使う場合は、上の導入セットを選んでください。** 公開版では純正カード由来の画像・音声・台詞などをCIAから分離しています。初回だけ、手元のカードデータから専用の素材ファイルをPCで作ります。視聴には実物のDSテレビが必要です。
+
+**旧公開版「DS-TV AV」1.17からの更新**　[新しいCIA](https://github.com/kuiyasaigono/DSTV-Plus/releases/download/v1.17-plus/DSTV-Plus-v1.17-public.cia) をインストールします。変更点は名前とアイコンです。作成済みの `SD:/DSTV/AV117.BIN`、設定、受信履歴、録画はそのまま使えます。素材内蔵版から移る場合は、先に下の手順で素材を準備してください。
 
 ## できること
 
@@ -29,7 +31,7 @@
 
 ### 1. PCで素材を作る
 
-1. [導入セット](https://github.com/kuiyasaigono/DS-TV-AV/releases/download/v1.17/DSTV-AV-v1.17-kit.zip) を書き込み可能なフォルダーに**すべて展開**します。GitHubの「Source code」とは内容が異なります。
+1. [導入セット](https://github.com/kuiyasaigono/DSTV-Plus/releases/download/v1.17-plus/DSTV-Plus-v1.17-kit.zip) を書き込み可能なフォルダーに**すべて展開**します。GitHubの「Source code」とは内容が異なります。
 2. Windowsで [Python](https://www.python.org/downloads/windows/) が使えることを確認し、手元の `.nds` を `Prepare.cmd` にドラッグ＆ドロップします。ダブルクリックして選択することもできます。
 3. PillowとNumPyがない場合は導入の確認が出ます。Yでセット内の `.dstv-venv` にインストールします。パッケージの取得時にはネット接続が必要です。カードデータの変換はPC内で行います。
 4. `OK` と表示されたら、セット内の `SD/DSTV/AV117.BIN` を確認します。変換後のサイズは **1,875,241バイト** です。同じ名前で別の内容のファイルがあれば上書きせず停止します。
@@ -58,7 +60,7 @@ SDカードのルート
 ├─ DSTV/
 │  └─ AV117.BIN              ← 起動時に毎回読み込みます
 └─ cias/
-   └─ DSTV-AV-v1.17-public.cia
+   └─ DSTV-Plus-v1.17-public.cia
 ```
 
 `SD/SD/DSTV` や `DSTVLOG/AV117.BIN` には置かないでください。`.nds` は3DSにコピーする必要がありません。
@@ -66,7 +68,7 @@ SDカードのルート
 ### 3. 本体で起動する
 
 1. 本体の電源を切ってSDと純正DSテレビを挿入します。アンテナを伸ばします。
-2. FBIなどで `DSTV-AV-v1.17-public.cia` をインストールし、HOMEメニューの「DS-TV AV」を起動します。
+2. FBIなどで `DSTV-Plus-v1.17-public.cia` をインストールし、HOMEメニューの「DSTV+」を起動します。
 3. 初回は起動画面で **X** を押して受信地域を選びます。あとから「工具 → 地域」でも変更できます。
 4. 番組表の取得が終わったら、リモコンの局番号にタッチします。先に視聴したいときは取得中に **B** で打ち切れます。
 
@@ -131,8 +133,13 @@ SDカードのルート
 
 ## 配布物と検証範囲
 
-[公開用CIA単体](https://github.com/kuiyasaigono/DS-TV-AV/releases/download/v1.17/DSTV-AV-v1.17-public.cia) · [変換ツール単体](https://github.com/kuiyasaigono/DS-TV-AV/releases/download/v1.17/DSTV-Prepare-1.17.pyz) · [チェックサム](https://github.com/kuiyasaigono/DS-TV-AV/releases/download/v1.17/SHA256SUMS.txt)
+[公開用CIA単体](https://github.com/kuiyasaigono/DSTV-Plus/releases/download/v1.17-plus/DSTV-Plus-v1.17-public.cia) · [変換ツール単体](https://github.com/kuiyasaigono/DSTV-Plus/releases/download/v1.17-plus/DSTV-Prepare-1.17.pyz) · [チェックサム](https://github.com/kuiyasaigono/DSTV-Plus/releases/download/v1.17-plus/SHA256SUMS.txt)
 
-1.17の素材内蔵版では実機で視聴、字幕、ＴＶやん、録画を確認しました。**この公開用CIAは素材の読み込み方法を変更しています。** ビルドとPCの模擬環境で検証しており、公開版の実機動作は未確認です。
+1.17の素材内蔵版では実機で視聴、字幕、ＴＶやん、録画を確認しました。**この公開用CIAは素材の読み込み方法を変更しています。** 公開版の実機動作は未確認です。PC上でCIAのタイトルID、6言語のHOMEメニュー名、バナーのチェックサム、素材ファイルとの互換性を検査しています。
 
 本プロジェクトは任天堂の公式製品ではありません。変換ツールは各自のカードデータをローカルで処理します。第三者のライセンス表記は [libnds](libnds_license.txt) と [Noto Sans JP](font_license.txt) を参照してください。
+
+## [Contributors](https://github.com/kuiyasaigono/DSTV-Plus/graphs/contributors)
+
+- [kuiyasaigono](https://github.com/kuiyasaigono) — 企画、実機での受信・録画テスト、配布
+- [Codex](https://github.com/codex)（OpenAI）— 実装、ログ解析、ビルドと動作検証の支援

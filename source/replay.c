@@ -64,7 +64,7 @@ static void list_log(unsigned count,const unsigned *ids){
  char path[64];lastMovieLog=0;
  if(!new_log("RL",path))return;
  FILE *f=fopen(path,"ab");if(!f)return;
- fprintf(f,"DS-TV AV 1.17 REPLAY_LIST count=%u error=%d newest=%u\n",count,listError,count?ids[0]:0);
+ fprintf(f,"DSTV+ 1.17 REPLAY_LIST count=%u error=%d newest=%u\n",count,listError,count?ids[0]:0);
  fclose(f);
 }
 unsigned movies(unsigned **out){
@@ -225,7 +225,7 @@ static void note(bool begin,int reason){
  if(!r.log && begin)r.log=new_log("RP",record);
  if(!r.log)return;
  FILE *f=fopen(record,"ab");if(!f){r.log=0;return;}
- if(begin)fprintf(f,"DS-TV AV 1.17 REPLAY_OPEN file=R%06u.AVI format=%s ch=%u n=%u hold=%u delay_ms=%u extra=%u\n",
+ if(begin)fprintf(f,"DSTV+ 1.17 REPLAY_OPEN file=R%06u.AVI format=%s ch=%u n=%u hold=%u delay_ms=%u extra=%u\n",
     r.num,r.old?"RGB555":"I420",r.ch,r.n,r.held,r.delay,leadSlots);
  else fprintf(f,"REPLAY_END result=%d pos=%u slots=%u rebuffer=%u skip=%u read_max_us=%u decode_max_us=%u reads=%u draws=%u pause=%u seek=%u\n",
     reason,r.position,r.n,r.restarts,r.skipped,r.ioMax,worstDecode,reads,draws,pauses,seeks);
@@ -298,7 +298,7 @@ int replay(unsigned num){
  r.log=new_log("RP",record);
  if(r.log){
   FILE *trace=fopen(record,"ab");
-  if(trace){fprintf(trace,"DS-TV AV 1.17 REPLAY_SELECT file=R%06u.AVI\n",num);fclose(trace);}
+  if(trace){fprintf(trace,"DSTV+ 1.17 REPLAY_SELECT file=R%06u.AVI\n",num);fclose(trace);}
  }
  bool opened=false;
  if(!start_clock())result=-5;

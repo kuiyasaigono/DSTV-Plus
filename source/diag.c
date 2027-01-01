@@ -1066,7 +1066,7 @@ static bool prior_scan(FILE *file,const unsigned *list,unsigned count,unsigned *
     char row[384];
     unsigned first=0,second=0,repeat=0,visited=0;
     bool begin=false,end=false;
-    if(!fgets(row,sizeof(row),file) || !strstr(row," DS-TV AV ") || log_number(row," selected=")!=SCAN_AREA)return false;
+    if(!fgets(row,sizeof(row),file) || (!strstr(row," DS-TV AV ") && !strstr(row," DSTV+ ")) || log_number(row," selected=")!=SCAN_AREA)return false;
     for(unsigned n=0;n<640 && fgets(row,sizeof(row),file);n++){
         if(!strchr(row,'\n'))return false;
         if(strstr(row," AREA_BEGIN ")){
@@ -1225,7 +1225,7 @@ void run_test(Report *r,unsigned channel) {
     epoch=now_us();
     render(r);
     create_log(r);
-    log_event("DS-TV AV 1.17 TWL UNSJ01 rev0 run=%06u selected=%u (0=auto 63=area)",r->number,channel);
+    log_event("DSTV+ 1.17 TWL UNSJ01 rev0 run=%06u selected=%u (0=auto 63=area)",r->number,channel);
     log_event("CLOCK self_test=%s",clock_fault?"FAIL":"OK");
     log_event("Signal heuristic: register 32h equals 10 twice. AV results are candidates only.");
     if(log_ok()){
