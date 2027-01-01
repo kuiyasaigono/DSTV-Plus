@@ -1,4 +1,4 @@
-"""Read-only structure check for finalized DS-TV AV 1.9 to 1.17 AVI files.
+"""Read-only structure check for finalized DS-TV AV 1.9 to 1.21 AVI files.
 Usage: python check_avi.py R000001.AVI [R000002.AVI ...]
 No decoder required. This does not judge picture or sound quality.
 """

@@ -22,6 +22,7 @@ bool guide_busy(void);
 void guide_service(bool permit);
 void guide_end(void);
 unsigned guide_revision(void);
+int64_t guide_wall(void);
 bool guide_clock(unsigned *hour,unsigned *minute,unsigned *day);
 bool guide_query(unsigned mask);
 unsigned key_to_channel(unsigned key);
@@ -30,7 +31,8 @@ void remember_channel(unsigned ch);
 
 enum { SCAN_AREA=63 };
 void guide_area(const unsigned char *channels);
-void guide_sweep(unsigned ch);
+void guide_sweep(unsigned ch,unsigned pass);
+bool guide_filter(bool collect);
 bool guide_fault(void);
 bool guide_empty_confirmed(unsigned minimum);
 unsigned guide_parts(unsigned ch);
@@ -39,3 +41,7 @@ void guide_clear_list(void);
 
 unsigned guide_recall(unsigned region);
 int guide_store(unsigned region);
+
+bool guide_blank_limit(unsigned minimum);
+bool area_first_only(void);
+bool area_shortcut(void);

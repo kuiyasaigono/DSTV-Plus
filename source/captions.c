@@ -143,6 +143,27 @@ static void enqueue(uint32_t pts,unsigned delay) {
 }
 /* Rasterise once per new caption. Only the small prepared strip is
  * copied to the inactive upper page or to the lower status panel. */
+/* A 192px copy leaves the remote's control strip unobstructed. Short
+ * captions stay at 1:1. Only downsample long lines, once per subtitle.
+ * The original canvas is still used for the upper screen and history. */
+static uint16_t lowerCanvas[ROWS*HEIGHT*192] __attribute__((aligned(4)));
+static void lower_row(unsigned row,bool wide){
+    const uint16_t *src=(const uint16_t*)canvas+row*256;
+    uint16_t *dst=lowerCanvas+row*192;
+    for(unsigned j=0;j<HEIGHT;j++,src+=256,dst+=192){
+        if(!wide){memcpy(dst,src+32,384);continue;}
+        for(unsigned i=0;i<64;i++){
+            unsigned a=src[i*4+1],b=src[i*4+2];
+            dst[i*3]=src[i*4];
+            dst[i*3+1]=(a&b)+(((a^b)&0x7bde)>>1);
+            dst[i*3+2]=src[i*4+3];
+        }
+    }
+}
+void cc_lower_blit(uint16_t *dest){
+    for(unsigned j=0;j<cc_rows();j++)
+        memcpy(dest+j*256,lowerCanvas+j*192,384);
+}
 static void raster(const Page *pg) {
     unsigned rows=0;
     for(unsigned r=0;r<ROWS;r++)if(pg->count[r])++rows;
@@ -178,6 +199,7 @@ static void raster(const Page *pg) {
             }
             x+=width;
         }
+        lower_row(y-1,pg->width[r]>24);
         y+=HEIGHT;
     }
     ++cc.draws;
@@ -470,6 +492,9 @@ static void step_link(bool permit_request,uint64_t now) {
 void cc_service(bool permit_request) {
     if(cc.state==IDLE) {
         guide_service(permit_request);
+        /* A late guide reply must never be read as a caption or a
+         * reception status. A/V transfers have a separate data port. */
+        if(guide_fault()){disable_link(5);return;}
         if(guide_busy())return;
     }
     if(cc.state==DISABLED || (cc.state==IDLE && (!permit_request || placement==CC_OFF)))return;

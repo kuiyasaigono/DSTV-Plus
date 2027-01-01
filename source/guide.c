@@ -6,14 +6,15 @@
 enum { EIT=64,NIT=4,TOT=32, SPACE=96+94*94, LIMIT=12288 };
 static Station stations[63];
 static unsigned keys[13]={0,27,26,0,25,24,22,23,21,16,0,0,0};
-static unsigned serial,tod,weekday;
+static unsigned serial,tod;
 static uint64_t tick;
 static bool enabled,regional;
 static unsigned broadcast_day;
 static struct {
  unsigned channel,state,kind,code,ack,size,remaining,got,valid,fail,negative,queries,peak;
- unsigned nit,eit,tot,emptyEit;
- bool stalled,fast,unsafe;
+ unsigned nit,eit,tot,emptyEit,pass,rearms,rearmAt,offAck,after,rejected,firstMs,eitReads;
+ uint64_t started;
+ bool stalled,fast,unsafe,noReset;
  uint64_t due[3],deadline,next;
  uint32_t packet[LIMIT/4];
 } g;
@@ -48,11 +49,22 @@ unsigned guide_parts(unsigned ch){
 bool guide_fault(void){return g.unsafe;}
 bool guide_empty_confirmed(unsigned minimum){
  unsigned key=stations[g.channel].remote;
- return g.fast && !g.state && !g.fail && !g.unsafe && g.nit && !g.eit &&
+ return g.fast && !g.state && !g.fail && !g.unsafe && g.nit && !g.eit && !g.rejected &&
+        g.emptyEit==g.eitReads && (g.pass==1 ||
+        (g.pass==2 && !g.noReset && g.rearms && g.emptyEit>=g.rearmAt+3)) &&
         key && key<=12 && keys[key]==g.channel && g.emptyEit>=minimum;
 }
-void guide_sweep(unsigned ch){
- guide_begin(ch);g.fast=true;
+/* A completely silent NIT is also possible on the retry (AV43, 22ch).
+ * Only trim clean, explicitly empty EIT replies. Never trim an incomplete
+ * p/f pair, parse failure, bad filter acknowledgement, or active request. */
+bool guide_blank_limit(unsigned minimum){
+ if(g.nit)return guide_empty_confirmed(minimum);
+ return g.fast && !g.state && !g.fail && !g.unsafe && !g.stalled &&
+        !g.rejected && !g.eit && !g.rearms && !g.noReset &&
+        g.eitReads==g.emptyEit && g.emptyEit>=minimum;
+}
+void guide_sweep(unsigned ch,unsigned pass){
+ guide_begin(ch);g.fast=true;g.pass=pass;
  uint64_t t=stream_ticks();
  g.due[0]=t+LIVE_TPS/2;
  g.due[1]=t+LIVE_TPS/8;
@@ -76,7 +88,8 @@ void guide_begin(unsigned ch){
  memset(&g,0,sizeof(g));g.channel=ch;
  remember_channel(ch);
  uint64_t t=stream_ticks();
- g.due[0]=t+LIVE_TPS*2u;g.due[1]=t+LIVE_TPS*3u;g.due[2]=t+LIVE_TPS*4u;
+ g.started=t;
+ g.due[0]=t+LIVE_TPS*2u;g.due[1]=t+LIVE_TPS;g.due[2]=t+LIVE_TPS*3u;
 }
 static unsigned be(const uint8_t *p){return p[0]*256+p[1];}
 static unsigned bcd(unsigned a){return (a&15)>9 || (a>>4)>9?100:(a>>4)*10+(a&15);}
@@ -84,10 +97,18 @@ static unsigned hms(const uint8_t *p){
  unsigned h=bcd(*p),m=bcd(p[1]),s=bcd(p[2]);
  return h>=100||m>=60||s>=60?~0u:h*3600+m*60+s;
 }
+/* Japanese TOT and the DS RTC are both wall times here. The MJD of
+ * 1970-01-01 is 40587. Do not apply a second timezone adjustment. */
+int64_t guide_wall(void){
+ uint64_t now=stream_ticks();
+ if(!tick || now<tick || broadcast_day<40587 || tod>=86400)return 0;
+ return (int64_t)(broadcast_day-40587)*86400+tod+(int64_t)((now-tick)/LIVE_TPS);
+}
 bool guide_clock(unsigned *h,unsigned *m,unsigned *d){
- if(!tick || stream_ticks()<tick)return false;
- unsigned t=tod+(unsigned)((stream_ticks()-tick)/LIVE_TPS);
- *d=(weekday+t/86400)%7;*h=(t/3600)%24;*m=(t/60)%60;return true;
+ int64_t stamp=guide_wall();
+ if(!stamp)return false;
+ unsigned t=(unsigned)(stamp%86400);
+ *d=(unsigned)((stamp/86400+4)%7);*h=t/3600;*m=(t/60)%60;return true;
 }
 static unsigned jis(unsigned a,unsigned b){
  if(a<33 || b<33 || a>126 || b>126)return 31;
@@ -168,8 +189,15 @@ static bool event(Station *s,const uint8_t *p,unsigned len){
   }
  }
  if(!e.valid)return false;
- if(idx==0 && s->programme[0].valid && s->programme[0].id!=e.id)
-  s->programme[1].valid=false;
+ /* Do not lose a following event received before the present event.
+  * Conversely, do not combine two transport streams or overlapping slots. */
+ if(s->tsid && s->tsid!=be(p+8)){
+  s->programme[0].valid=s->programme[1].valid=false;
+ }
+ if(idx==0 && s->programme[1].valid && e.duration){
+  int64_t gap=((int)s->programme[1].day-(int)e.day)*86400LL+s->programme[1].start-e.start;
+  if(gap<(int64_t)e.duration)s->programme[1].valid=false;
+ }
  s->programme[idx]=e;s->tsid=be(p+8);s->received=stream_ticks();
  ++g.eit;return true;
 }
@@ -208,7 +236,7 @@ static bool parse(const uint8_t *p,unsigned n){
   if(*p==0x4e && g.kind==EIT)valid|=event(s,p,len);
   if(*p==0x40 && g.kind==NIT)valid|=network(s,p,len);
   if(*p==0x73 && g.kind==TOT && len>=14 && hms(p+5)<86400){
-   broadcast_day=be(p+3);weekday=(broadcast_day+3)%7;tod=hms(p+5);tick=stream_ticks();valid=true;++g.tot;
+   broadcast_day=be(p+3);tod=hms(p+5);tick=stream_ticks();valid=true;++g.tot;
   }
   p+=len;n-=len;
  }
@@ -217,8 +245,9 @@ static bool parse(const uint8_t *p,unsigned n){
 }
 bool guide_busy(void){return g.state!=0;}
 static void suspend(unsigned err){
+ unsigned state=g.state;
  g.state=0;g.stalled=true;g.unsafe=true;++g.fail;
- log_event("EPG_PAUSE ch=%u mask=%u code=%04X reason=%u remaining=%u",g.channel,g.kind,g.code,err,g.remaining);
+ log_event("EPG_PAUSE ch=%u mask=%u code=%04X reason=%u remaining=%u state=%u",g.channel,g.kind,g.code,err,g.remaining,state);
 }
 static unsigned title_len(const Programme *p){
  unsigned n=0;
@@ -227,15 +256,25 @@ static unsigned title_len(const Programme *p){
 }
 static void done(uint64_t t){
  bool valid=false;
- if(g.code==0x0534 && g.size<=LIMIT){
+ if(g.kind==EIT)++g.eitReads;
+ if(g.code==0x0534 && g.size<=LIMIT && g.ack==g.kind){
   valid=parse((const uint8_t*)g.packet,g.size);
   if(valid){
    ++g.valid;
+   if(g.kind==EIT){
+    if(!g.firstMs)g.firstMs=(unsigned)((t-g.started)*1000u/LIVE_TPS);
+    if(g.rearms)++g.after;
+   }
    if(g.kind==EIT && (g.eit<=4 || g.fast)){
     const Programme *p=station(g.channel)->programme;
     log_event("EPG_DATA ch=%u parts=%u now=%u from=%u chars=%u next=%u next_from=%u next_chars=%u genre=%u minor=%u",g.channel,guide_parts(g.channel),
        p[0].id,p[0].start,title_len(p),p[1].id,p[1].start,title_len(p+1),p->valid?p->genre:12,p->valid && p->subPlusOne?p->subPlusOne-1:16);
    }
+  }else if(g.kind==EIT){
+   /* A complete, but unusable, p/f reply must not disable time and
+    * network updates. Back off on repeated content failures. */
+   ++g.rejected;
+   if(g.rejected<=2)log_event("EPG_REJECT ch=%u len=%u first=%02X",g.channel,g.size,g.size?*(uint8_t*)g.packet:0);
   }else ++g.fail;
  }else if(g.code==0x0544){
   ++g.negative;
@@ -248,17 +287,63 @@ static void done(uint64_t t){
  unsigned j=g.kind==EIT?0:g.kind==NIT?1:2;
  g.due[j]=t+LIVE_TPS*(valid?(j==0?18:120):(j==0?4:12));
  if(g.fast){
-  if(!j)g.due[0]=t+LIVE_TPS*3/4;
+  if(!j)g.due[0]=t+LIVE_TPS*(g.eitReads&1?5:7)/10;
   else if(!valid)g.due[j]=t+LIVE_TPS*(j==1?2:3);
  }
- if(!g.fast && !j && valid && guide_parts(g.channel)!=3)g.due[0]=t+LIVE_TPS*3u;
+ if(!g.fast && j && !valid && g.queries<12)g.due[j]=t+LIVE_TPS*2;
+ if(!g.fast && !j){
+  if(valid && guide_parts(g.channel)!=3)g.due[0]=t+LIVE_TPS*2u;
+  if(!valid && g.emptyEit<6 && !g.rejected)g.due[0]=t+LIVE_TPS*(g.eitReads&1?5:7)/4;
+  if(!valid && g.rejected>=3)g.due[0]=t+LIVE_TPS*12u;
+ }
  g.next=t+LIVE_TPS/8;g.state=0;
  if(g.fail>=4)g.stalled=true;
+}
+/* A 0544/03 reply means the receiver has no section ready. Repeating
+ * the same read indefinitely did not help on some stations. On a retry
+ * sweep or after consecutive confirmed empty live replies, give the SI
+ * filter one fresh start using the two masks supported by UNSJ01.
+ * No retune, no audio/video reset, no new request while recording.
+ * Hold ownership of the shared FIFO through both fixed-size replies. */
+static bool should_rearm(void){
+ if(g.eit || g.fail || g.unsafe || !g.nit || g.noReset || g.rearms>=2)return false;
+ if(g.fast && g.pass!=2)return false;
+ if(guide_parts(g.channel))return false;
+ if(g.fast)return g.pass==2 && !g.rearms && g.emptyEit>=2;
+ return g.tot && g.emptyEit>=g.rearmAt+4 && g.emptyEit>=(g.rearms?14u:4u) && !rec_busy();
+}
+static void rearm_step(uint64_t t){
+ uint32_t n,head,ack;
+ if(g.state==4){
+  if(!cc_count(&n) || n || !guide_filter(true)){suspend(10);return;}
+  g.state=5;g.next=t+LIVE_TPS/1000;
+  return;
+ }
+ if(!cc_count(&n) || n>8){suspend(11);return;}
+ if(n<8){g.next=t+LIVE_TPS/1000;return;}
+ if(!cc_read(&head,true) || !cc_read(&ack,true)){suspend(12);return;}
+ unsigned expected=g.state==3?0x25:0x65;
+ bool ok=head==0x06000224 && (ack&255)==expected;
+ if(g.state==3){
+  g.offAck=ok;
+  /* Even a rejected selection must be followed by the normal mask. */
+  g.state=4;g.next=t+LIVE_TPS/64;
+ }else{
+  g.state=0;g.next=t+LIVE_TPS/8;g.due[0]=t+LIVE_TPS/2;
+  log_event("EPG_REARM ch=%u pass=%u attempt=%u empty=%u off=%u on=%u head=%08lX ack=%02X",
+   g.channel,g.pass,g.rearms,g.emptyEit,g.offAck,ok,(unsigned long)head,(unsigned)ack&255);
+  if(!ok || !g.offAck)g.noReset=true;
+ }
 }
 static void poll(uint64_t t,bool permit){
  uint32_t n,v;
  if(!g.state){
   if(!enabled || g.stalled || !permit || t<g.next)return;
+  if(should_rearm()){
+   if(!cc_count(&n) || n || !guide_filter(false)){suspend(9);return;}
+   g.rearmAt=g.emptyEit;++g.rearms;g.state=3;g.deadline=t+LIVE_TPS/4;g.next=t+LIVE_TPS/1000;
+   return;
+  }
   unsigned j=0;while(j<3 && t<g.due[j])++j;
   if(j==3)return;
   g.kind=j==0?EIT:j==1?NIT:TOT;
@@ -268,6 +353,7 @@ static void poll(uint64_t t,bool permit){
  }
  if(t>=g.deadline){suspend(2);return;}
  if(t<g.next)return;
+ if(g.state>=3){rearm_step(t);return;}
  if(!cc_count(&n) || n>16384){suspend(3);return;}
  if(g.state==1){
   if(n<5){g.next=t+LIVE_TPS/1000;return;}
@@ -300,6 +386,8 @@ void guide_service(bool permit){
 }
 void guide_end(void){
  if(!enabled && !g.queries)return;
+ log_event("EPG_QUALITY ch=%u pass=%u reads=%u empty03=%u rejected=%u rearmed=%u after=%u first_ms=%u parts=%u",
+  g.channel,g.pass,g.eitReads,g.emptyEit,g.rejected,g.rearms,g.after,g.firstMs,guide_parts(g.channel));
  log_event("EPG_END ch=%u queries=%u ok=%u empty=%u failed=%u eit=%u nit=%u tot=%u key=%u state=%u suspended=%u max_us=%u",
   g.channel,g.queries,g.valid,g.negative,g.fail,g.eit,g.nit,g.tot,stations[g.channel].remote,g.state,g.stalled,
   (unsigned)((uint64_t)g.peak*1000000/LIVE_TPS));
@@ -371,7 +459,7 @@ unsigned guide_recall(unsigned region){
   stations[ch]=*s;++n;
  }
  if(n){
-  broadcast_day=(unsigned)(current/86400);weekday=(broadcast_day+3)%7;
+  broadcast_day=(unsigned)(current/86400);
   tod=(unsigned)(current%86400);tick=stream_ticks();++serial;
  }
 out:

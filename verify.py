@@ -17,20 +17,20 @@ header,typ,ver,cert,tik,tmd,meta,length=unpack_from('<IHHIIIIQ',data)
 start=align(header)+align(cert)
 title=bytes.fromhex('000480044856384A')
 assert data[start+0x1dc:start+0x1e4]==title
-assert unpack_from('>H',data,start+0x1e6)[0]==0x4400
+assert unpack_from('>H',data,start+0x1e6)[0]==0x5400
 start+=align(tik)
 assert data[start+0x18c:start+0x194]==title
-assert unpack_from('>HH',data,start+0x1dc)==(0x4400,1)  # Title version, content count
+assert unpack_from('>HH',data,start+0x1dc)==(0x5400,1)  # Title version, content count
 assert sha256(srl).digest()==data[start+0xb14:start+0xb34]
 start+=align(tmd)
 assert srl==data[start:start+length]
-assert srl[0x12]==3 and srl[0xc:0x10]==b'HV8J' and srl[0x1e]==17
+assert srl[0x12]==3 and srl[0xc:0x10]==b'HV8J' and srl[0x1e]==21
 assert unpack_from('<Q',srl,0x230)[0]==0x000300044856384A
 assert unpack_from('<I',srl,0x1b4)[0]==0x128
 assert crc16(srl[:350])==unpack_from('<H',srl,350)[0]
 banner=unpack_from('<I',srl,0x68)[0]
 assert crc16(srl[banner+0x20:banner+0x840])==unpack_from('<H',srl,banner+2)[0]
-assert b'DSTV+ 1.17' in srl and b'sd:/DSTVLOG/' in srl
+assert b'DSTV+ 1.21' in srl and b'sd:/DSTVLOG/' in srl
 assert b'READY_TRACE stage=' in srl and b'AV_SUMMARY ch=' in srl
 assert all(x in srl for x in (b'LIVE ch=',b'PLAY_END reason=',b'PLAY_BEGIN ch=',b'PLAYBACK_STOPPED'))
 assert all(x in srl for x in (b'BUFFER_BEGIN',b'BUFFER_END',b'v_gap_us=',b'a_gap_us=',b'PREROLL ch=',b'HANDOFF ch=',b'PHASE_FIX ch=',b'AUDIO_STATS ch='))
@@ -41,12 +41,15 @@ assert unpack_from('<H',srl,banner)[0] == 1
 for language in range(6):
     pos = banner + 0x240 + 256 * language
     label = srl[pos:pos+256].decode('utf-16-le').rstrip('\0')
-    assert label == 'DSTV+\nLive TV 1.17\nHomebrew', (language, label)
-assert b'DSTV+ 1.17 TWL' in srl and b'DSTV+ 1.17 REPLAY_OPEN' in srl
+    assert label == 'DSTV+\nLive TV 1.21\nHomebrew', (language, label)
+assert b'DSTV+ 1.21 TWL' in srl and b'DSTV+ 1.21 REPLAY_OPEN' in srl
 assert b' DS-TV AV ' in srl and b' DSTV+ ' in srl   # scan history in both formats
 assert all(x in srl for x in (b'SYNC_BEGIN ch=',b'SYNC_SET ch=',b'SYNC_END ch=',b'REC_IO ch=',b'SD_PREP ',b'I420'))
 assert all(x in srl for x in (b'QUICK_READY ',b'PLAY_READY ',b'EPG113.DAT',b'AREA_BEGIN ',b'AREA_END ',b'AREA_CH ',b'EPG_END ',b'REPLAY_END ',b'REPLAY_OPEN '))
 assert all(x in srl for x in (b'TV112R',b'TV113A',b'TV114M',b'AREA_PLAN ',b'AREA_EARLY ',b'AREA_TIME '))
+assert all(x in srl for x in (b'EPG_REARM ch=',b'EPG_QUALITY ch=',b'REC_RATE ch=',b'copy_kib=',b'drain_ms='))
+assert all(x in srl for x in (b'WARM_CHECK ',b'WARM_FALLBACK ',b'AREA_PROBE ',b'TIMER_BEGIN ',b'TIMER_END ',b'TMR119A.DAT',b'TMR119B.DAT',b'TMR121A.DAT',b'TMR121B.DAT',b'TIMER_PLAN '))
+assert all(x in srl for x in (b'TIMER_UI ',b'TIMER_EDIT ',b'AREA_LIMIT ',b'AREA_PASS1 '))
 assert b'MOCK INPUT' not in srl and b'sdmc:/' not in srl
 assert b'sd:/DSTV/AV117.BIN' in srl and b'DSTV117' in srl
 # Reject packaging the private input or the original all-in-one bank.

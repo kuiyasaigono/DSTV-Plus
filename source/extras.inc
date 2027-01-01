@@ -140,7 +140,7 @@ static void rest_screen(void){
  mid(100,171,WHITE,"画面をタッチして一覧へ");
 }
 static void panel_return(void){
- noteFreeze=false;memo_release();unfold=false;
+ noteFreeze=false;memo_release();
  if(page==DESIGN_PAGE || page==PICTURE_PAGE || page==SOUND_PAGE || page==GUIDESET_PAGE)page=CONFIG_PAGE;
  else if(page==REST_PAGE && restMenu<6)restMenu=6;
  else if(page==BOOK_PAGE || page==FRIEND_PAGE || page==REST_PAGE || page==NOTE_PAGE || page==TRIP_PAGE)page=TOOLS_PAGE;
@@ -183,8 +183,8 @@ static void extra_panel(const LiveView *v){
   case DESIGN_PAGE:{
    static const char *const names[]={"緑の思い出","秋のトキメキ","冷静グレー","いつも浜辺で"};
    skin_at(BG_THEME,0,0);header(names[design]);back_key();
-   centre_skin(SK_THEMES+11,98,104);shortcut(25,"配置");
-   fillbox(199,67,56,21,BLACK);mid(227,72,MINT,extended?"拡張":"標準");
+   centre_skin(SK_THEMES+11,98,104);shortcut(25,"ボタン");
+   fillbox(199,67,56,21,BLACK);mid(227,72,MINT,extended?"強調":"標準");
    int x=50+(design&1)*96,y=52+(design/2)*89;
    centre_skin(SK_THEMES+12,x,y);
    if(pulse && (pulse&1))centre_skin(SK_THEMES+4+2*design,x,y+9);
@@ -252,7 +252,7 @@ static unsigned extra_touch(unsigned x,unsigned y){
  if(page==FRIEND_PAGE){yan_down(x,y);return 0;}
  if(page==DESIGN_PAGE){
   if(!side){design=(x>=98)+2*(y>=104);styleDirty=true;}
-  else if(y<90){extended=!extended;unfold=false;styleDirty=true;}
+  else if(y<90){extended=!extended;styleDirty=true;}
   return 0;
  }
  if(page==PICTURE_PAGE){

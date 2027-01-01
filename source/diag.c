@@ -8,6 +8,7 @@
 #include <unistd.h>
 #include <sys/stat.h>
 #include "player.h"
+#include "schedule.h"
 
 static char logpath[80];
 static int io_error;
@@ -453,6 +454,11 @@ bool guide_query(unsigned mask) {
     return delay_us(100) && writeport(3,0x6000e,0x1405) && writeport(3,0x6000e,6) &&
            writeport(3,0x6000e,mask<<8);
 }
+bool guide_filter(bool collect) {
+    if(!verified)return false;
+    return delay_us(100) && writeport(3,0x6000e,0x1402) && writeport(3,0x6000e,6) &&
+           writeport(3,0x6000e,collect?0x6400:0x2000);
+}
 bool cc_request(void) {
     return delay_us(100) && writeport(3,0x6000e,0x1406) && writeport(3,0x6000e,5) &&
            writeport(3,0x6000e,0x0800);
@@ -865,6 +871,9 @@ static enum Phase survey(void) {
  * cadence as the working AUTO probe. A quiet program or a receiver
  * that never reports a single ready page must still reach live mode. */
 static bool quickEntry;
+/* One shot, never persisted. Only a completed area sweep or clean
+ * viewing session can hand off an idle port to the next direct tune. */
+static bool warmReady,warmTrial;
 static bool preroll(void) {
     enum { GROUPS=10, READS=8 };
     uint64_t begin=now_us();
@@ -991,6 +1000,10 @@ static enum Phase begin_live(unsigned requested) {
             if(fallback!=DONE)return fallback;
         }
         target=ui->channel;
+    } else if(warmTrial) {
+        enum Phase status=tune_live(target);
+        if(status!=DONE)return status;
+        log_event("WARM_READY ch=%u elapsed_ms=%u",target,(unsigned)((now_us()-epoch)/1000));
     } else if(quickEntry) {
         enum Phase status=quick_tune(target);
         if(status!=DONE)return status;
@@ -1022,8 +1035,9 @@ static enum Phase begin_live(unsigned requested) {
         hold_log();
         if(!log_ok())return SDFAIL;
         panel(CAPTURE,"PLAY",100);
-        log_event("PLAY_READY ch=%u route=%s elapsed_ms=%u",target,quickEntry?"QUICK":"NORMAL",(unsigned)((now_us()-epoch)/1000));
+        log_event("PLAY_READY ch=%u route=%s elapsed_ms=%u",target,warmTrial?"WARM":quickEntry?"QUICK":"NORMAL",(unsigned)((now_us()-epoch)/1000));
         enum PlayerExit outcome=play_channel(ui,&target,switched);
+        if(outcome!=PLAY_ERROR || ui->rounds || ui->audios)warmTrial=false;
         switched=true;
         show_saving();
         flush_log();
@@ -1039,6 +1053,7 @@ static enum Phase begin_live(unsigned requested) {
         remote_cursor(previous,target);ui_se(UI_CUE(10));
         enum Phase status=tune_live(target);
         if(status==NO_LOCK && target!=previous) {
+            timer_aborted();
             log_event("RETURN previous=%u missing=%u",previous,target);
             remote_cursor(target,previous);ui_se(UI_CUE(9));
             target=previous;
@@ -1049,7 +1064,9 @@ static enum Phase begin_live(unsigned requested) {
 }
 /* Timing hints only. Read a bounded number of old logs before touching
  * the receiver. Never use these hints as programme data or skip tuning. */
-static unsigned shortList;
+static unsigned shortList,deepList,lateList;
+static bool firstOnly;
+bool area_first_only(void){return firstOnly;}
 static unsigned log_number(const char *line,const char *key){
     const char *p=strstr(line,key);
     if(!p)return ~0u;
@@ -1062,13 +1079,14 @@ static unsigned log_number(const char *line,const char *key){
     }
     return (*p==' ' || *p=='\r' || *p=='\n' || !*p)?v:~0u;
 }
-static bool prior_scan(FILE *file,const unsigned *list,unsigned count,unsigned *empty,unsigned *early){
+static bool prior_scan(FILE *file,const unsigned *list,unsigned count,unsigned *empty,unsigned *early,unsigned *late){
     char row[384];
     unsigned first=0,second=0,repeat=0,visited=0;
     bool begin=false,end=false;
     if(!fgets(row,sizeof(row),file) || (!strstr(row," DS-TV AV ") && !strstr(row," DSTV+ ")) || log_number(row," selected=")!=SCAN_AREA)return false;
     for(unsigned n=0;n<640 && fgets(row,sizeof(row),file);n++){
         if(!strchr(row,'\n'))return false;
+        if(strstr(row," AREA_SKIPPED "))return false;
         if(strstr(row," AREA_BEGIN ")){
             if(begin || log_number(row," count=")!=count)return false;
             begin=true;
@@ -1081,6 +1099,8 @@ static bool prior_scan(FILE *file,const unsigned *list,unsigned count,unsigned *
             if(strstr(row," AREA_EARLY ")){repeat|=1u<<i;continue;}
             if(pass==1 && i!=visited++)return false;
             if(pass==2 && visited!=count)return false;
+            unsigned elapsed=log_number(row," ms="),parts=log_number(row," parts=");
+            if(parts>=1 && parts<=3 && elapsed>=(pass==1?7050u:5250u))*late|=1u<<i;
             if(log_number(row," lock=")==1 && log_number(row," parts=")==0 && log_number(row," ms=")<30000){
                 if(pass==1)first|=1u<<i;
                 else second|=1u<<i;
@@ -1109,15 +1129,16 @@ static void read_scan_history(unsigned number){
         FILE *f=fopen(path,"rb");
         if(!f)continue;
         setvbuf(f,sd_buffer,_IOFBF,sizeof(sd_buffer));
-        unsigned empty=0,early=0;
-        bool valid=prior_scan(f,list,count,&empty,&early);
+        unsigned empty=0,early=0,late=0;
+        bool valid=prior_scan(f,list,count,&empty,&early,&late);
         if(fclose(f) || !valid)continue;
         ++scans;
-        both&=empty;already&=early;
+        both&=empty;already&=early;lateList|=late;
     }
     /* After two short scans give the station a longer window again. */
-    shortList=scans==2?both&~already:0;
-    log_event("AREA_PLAN history=%u short_mask=%03X history_ms=%u",scans,shortList,(unsigned)((now_us()-epoch)/1000));
+    shortList=scans==2?both:0;
+    deepList=shortList&already;
+    log_event("AREA_PLAN history=%u short_mask=%03X deep_mask=%03X late_mask=%03X history_ms=%u",scans,shortList,deepList,lateList,(unsigned)((now_us()-epoch)/1000));
 }
 
 /* One tuner, one owner. Finish each variable-length FIFO reply before
@@ -1130,13 +1151,19 @@ static enum Phase collect_guide(void){
     }
     ui->state=TUNE;ui->stage="AREA";
     hold_log();
-    log_event("AREA_BEGIN count=%u passes=2 max_ms=%u retry_ms=%u",count,quickEntry?12500:21000,quickEntry?4250:15500);
-    bool started=false;
+    log_event("AREA_BEGIN count=%u passes=2 max_ms=%u retry_ms=%u",count,quickEntry?12500:21000,quickEntry?9250:15500);
+    firstOnly=false;
+    bool released=!area_shortcut(),started=false;
     enum Phase result=DONE;
     for(unsigned pass=1;pass<=2;pass++)for(unsigned i=0;i<count;i++){
-        unsigned ch=list[i],deadline=pass==1?(quickEntry?12500:21000):(quickEntry?4250:15500);
+        unsigned ch=list[i],deadline=pass==1?(quickEntry?12500:21000):(quickEntry?9250:15500);
+        if(pass==2 && !i){
+            log_event("AREA_PASS1 ready=%u count=%u elapsed_ms=%u",ready,count,(unsigned)((now_us()-epoch)/1000));
+            if(firstOnly){log_event("AREA_SKIPPED pass=2 reason=USER");goto finish;}
+        }
         if(pass==2 && guide_parts(ch)==3)continue;
         if(stop()){result=CANCEL;goto finish;}
+        if(timer_near()){log_event("AREA_YIELD pass=%u ch=%u",pass,ch);result=CANCEL;goto finish;}
         ui->channel=ch;
         area_progress(pass,i,count,ch,0,ready);
         bool locked=false,ack=false,change=started && pass==1;
@@ -1150,17 +1177,41 @@ static enum Phase collect_guide(void){
         ++ui->found;
         if(!sample_receipt() || (!quickEntry && !prime_audio()) || (!change && !pause_us(350000)) ||
            !follow_up(change)){result=PROBLEM;goto finish;}
-        guide_sweep(ch);
+        guide_sweep(ch,pass);
         uint64_t begin=now_us();
         unsigned last=0;
         for(unsigned loops=0;;loops++){
             if(stop()){result=CANCEL;break;}
             unsigned ms=(unsigned)((now_us()-begin)/1000);
             bool complete=guide_parts(ch)==3;
+            if(!area_shortcut())released=true;
+            else if(released)firstOnly=true;
+            if(pass==2 && firstOnly && !guide_busy()){
+                log_event("AREA_SKIPPED pass=2 ch=%u reason=USER",ch);
+                guide_end();goto finish;
+            }
             if((complete || ms>=deadline) && !guide_busy())break;
+            if(!guide_busy() && timer_near()){
+                log_event("AREA_YIELD pass=%u ch=%u ms=%u",pass,ch,ms);
+                result=CANCEL;break;
+            }
+            /* Do not shorten the wait on partial data, rejects, an unknown
+             * network, or before the second-pass filter has been restored.
+             * Every third scan gives a persistently empty service the entire
+             * second window. R+L always uses both full windows. */
+            bool deep=(deepList&(1u<<i))!=0;
             if(quickEntry && (shortList&(1u<<i)) && !guide_parts(ch) &&
-               ms>=(pass==1?4250u:3500u) && guide_empty_confirmed(pass==1?5u:4u)){
-                log_event("AREA_EARLY pass=%u ch=%u ms=%u",pass,ch,ms);
+               (pass==1 || !deep) && ms>=(pass==1?3250u:4000u) && guide_empty_confirmed(5)){
+                if(deep)log_event("AREA_PROBE pass=%u ch=%u ms=%u",pass,ch,ms);
+                else log_event("AREA_EARLY pass=%u ch=%u ms=%u",pass,ch,ms);
+                break;
+            }
+            /* No extra limits on a new lineup or on stations known to
+             * deliver late. Preserve the last two chances on the retry. */
+            if(quickEntry && shortList && !(lateList&(1u<<i)) &&
+               (pass==1 || (!deep && count>ready+2)) && !guide_parts(ch) &&
+               ms>=(pass==1?7050u:5250u) && guide_blank_limit(pass==1?10:8)){
+                log_event("AREA_LIMIT pass=%u ch=%u ms=%u",pass,ch,ms);
                 break;
             }
             if(ms>deadline+2400 || loops>32000){result=PROBLEM;break;}
@@ -1184,7 +1235,7 @@ finish:
         unsigned mask=guide_parts(list[i]);
         ready+=mask==3;partial+=mask==1 || mask==2;
     }
-    log_event("AREA_END count=%u complete=%u partial=%u missing=%u cancelled=%u",count,ready,partial,count-ready-partial,interrupted);
+    log_event("AREA_END count=%u complete=%u partial=%u missing=%u cancelled=%u",count,ready,partial,count-ready-partial,interrupted || result==CANCEL);
     return result;
 }
 static enum Phase test(unsigned requested) {
@@ -1201,6 +1252,16 @@ static enum Phase test(unsigned requested) {
     uint32_t confirm=0;
     if(!io(0xb8,0,0,0,&confirm) || confirm!=id)return SESSION;
     verified=true;
+    if(warmTrial){
+        uint32_t state=~0u,pending=~0u,video=~0u;
+        if(stop())return CANCEL;
+        bool ok=readreg(0x20e,&state) && state!=UINT32_MAX && (state&12u)==12u &&
+                readreg(4,&video) && video!=UINT32_MAX && (video&256u) &&
+                cc_count(&pending) && !pending;
+        log_event("WARM_CHECK ch=%u state=%08lX video=%08lX pending=%lu ready=%u",requested,(unsigned long)state,(unsigned long)video,(unsigned long)pending,ok);
+        if(!ok)return PROBLEM;
+        return begin_live(requested);
+    }
     if(!power_up()) {
         log_event("CONTROL_STOP stage=%s reads=%u writes=%u",ui->stage,reads,writes);
         return PROBLEM;
@@ -1213,6 +1274,8 @@ static enum Phase test(unsigned requested) {
 void run_test(Report *r,unsigned channel) {
     *r=(Report){.state=CHECK,.channel=channel==SCAN_AREA?0:channel,.stage="SD"};
     ui=r;
+    warmTrial=warmReady && quickEntry && channel>=13 && channel<=62;
+    warmReady=false;
     player_reset();
     scratch=malloc(sizeof(*scratch));
     if(!scratch){r->error=ENOMEM;r->state=PROBLEM;r->stage="MEM";render(r);return;}
@@ -1225,14 +1288,24 @@ void run_test(Report *r,unsigned channel) {
     epoch=now_us();
     render(r);
     create_log(r);
-    log_event("DSTV+ 1.17 TWL UNSJ01 rev0 run=%06u selected=%u (0=auto 63=area)",r->number,channel);
+    log_event("DSTV+ 1.21 TWL UNSJ01 rev0 run=%06u selected=%u (0=auto 63=area)",r->number,channel);
     log_event("CLOCK self_test=%s",clock_fault?"FAIL":"OK");
     log_event("Signal heuristic: register 32h equals 10 twice. AV results are candidates only.");
     if(log_ok()){
-        shortList=0;
+        timer_log_plan();
+        shortList=deepList=lateList=0;
         if(!clock_fault && channel==SCAN_AREA && quickEntry)read_scan_history(r->number);
         if(clock_fault)r->stage="CLOCK";
         enum Phase result=clock_fault?CLOCKFAIL:test(channel);
+        if(warmTrial && (result==NO_LOCK || result==PROBLEM) && !stop()){
+            /* hold_log shares the runtime buffer. Flush, reopen and validate
+             * the whole card again before any cold initialization. */
+            verified=false;slot_close();flush_log();
+            warmTrial=false;
+            log_event("WARM_FALLBACK ch=%u cause=%s stage=%s",channel,names[result],r->stage);
+            if(!stop())result=test(channel);
+        }
+        warmTrial=false;
         if(clock_fault)result=CLOCKFAIL;
         if(interrupted)result=CANCEL;
         verified=false;
@@ -1242,6 +1315,7 @@ void run_test(Report *r,unsigned channel) {
             r->areaMs=(unsigned)((now_us()-epoch)/1000);
             log_event("AREA_TIME elapsed_ms=%u route=%s",r->areaMs,quickEntry?"QUICK":"NORMAL");
         }
+        if(channel!=SCAN_AREA)timer_aborted();
         r->state=result;
         if(failed_addr)log_event("READ_FAIL addr=%06X",failed_addr);
         log_event("PROBE_RESULT selections=%u hits=%u passes=%u probe_samples=%u black=%u zero=%u preview_ch=%u best_ch=%u best_mode=%s",
@@ -1258,7 +1332,12 @@ void run_test(Report *r,unsigned channel) {
         verify_log();
     }
     if(!log_ok()){r->state=SDFAIL;r->error=(unsigned)io_error;}
-    else r->saved=true;
+    else {
+        r->saved=true;
+        bool sweep=channel==SCAN_AREA && r->state==DONE && r->found;
+        bool clean=r->state==PLAYED && r->rounds && r->audios && cc_idle();
+        warmReady=(sweep || clean) && !guide_busy() && !guide_fault() && !failed_addr;
+    }
     free(scratch);scratch=NULL;
     render(r);
 }

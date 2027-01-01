@@ -64,3 +64,7 @@ void pcm_stop(void);
 
 bool game_keys(unsigned k);
 bool game_owns_b(void);
+
+bool reserve_active(void);
+void reserve_controls(unsigned down,unsigned held,unsigned x,unsigned y);
+bool reserve_owns_b(void);

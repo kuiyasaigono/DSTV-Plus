@@ -17,6 +17,7 @@ void cc_present(void);
 unsigned cc_rows(void);
 const uint16_t *cc_glyphs(unsigned *len);
 const uint32_t *cc_pixels(void);
+void cc_lower_blit(uint16_t *dest);
 void cc_service(bool permit_request);
 bool cc_idle(void);
 void cc_finish(bool changing);

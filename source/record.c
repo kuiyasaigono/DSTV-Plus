@@ -3,6 +3,7 @@
  * Wire format overview: https://learn.microsoft.com/en-us/windows/win32/directshow/avi-riff-file-reference */
 #include "player.h"
 #include "record.h"
+#include "schedule.h"
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <fcntl.h>
@@ -17,7 +18,7 @@
 
 enum {
     W=256, H=144, Y0=(192-H)/2, RGB=W*H*2, PAIRS=RGB/4,
-    I420=W*H*3/2, BATCH=65536,
+    I420=W*H*3/2, BATCH=131072, WINDOW=2*BATCH, TABLE=384,
     SAMPLES=2*PCM_SAMPLES, RATE=(LIVE_TPS+PCM_TIMER/64)/(PCM_TIMER/32),
     AUDIO=4*SAMPLES, HDR=512, PAD=512-16, SMALL=AUDIO+512,
     BIG=SMALL+I420, TARGET=16384, MAX_PACKETS=18000, HEADROOM=8*1024*1024
@@ -28,14 +29,20 @@ typedef struct {
     uint32_t rgb[PAIRS], l[2*PCM_WORDS], r[2*PCM_WORDS];
     unsigned video;
 } Packet;
+_Static_assert(BIG<BATCH && (BATCH&(BATCH-1))==0 && WINDOW>=2*BATCH,"staging bounds");
 static Packet *ring;
 static unsigned capacity;
 static uint32_t *out,*colours;
-static bool warming,scanned;
+static bool warming,scanned,bookingIO;
 static atomic_uint warmed;
 static uint64_t preparedBytes;
 static unsigned warmCost,warmError;
 static void probe_space(void) {
+    if(bookingIO){
+        timer_io();
+        atomic_store_explicit(&warmed,1,memory_order_release);
+        return;
+    }
     uint64_t start=now_us();
     struct statvfs info;
     if(!statvfs(LOGDIR,&info))
@@ -51,14 +58,15 @@ static struct {
     atomic_uint put, get, stop, done, number, problem;
     unsigned channel, delay, remote, blocks, peak, thinned, missed, lastFile;
     unsigned end, reportAt;
+    uint64_t startUs,stopUs;
     bool started, active, picture, primed;
     const char *reason;
 } q;
 static struct {
     int fd, err;
     unsigned n, size, files, first, saved, full, maxUs, paused, budget, last;
-    uint64_t total,ioBytes,elapsed;
-    unsigned pending,bursts,calls,maxIo,openUs,spaceUs,colourUs,maxColour,firstUs;
+    uint64_t total,ioBytes,elapsed,finishedUs;
+    unsigned pending,offset,copied,bursts,calls,maxIo,openUs,spaceUs,colourUs,maxColour,firstUs;
     bool cached;
     unsigned char key[(MAX_PACKETS+7)/8];
     char path[48];
@@ -89,8 +97,7 @@ static bool failure(int error) {
     put(&q.problem,disk.err==ENOSPC?REC_FULL:REC_SD);
     return false;
 }
-static bool send_data(unsigned bytes) {
-    unsigned char *ptr=(unsigned char *)out;
+static bool send_from(unsigned char *ptr,unsigned bytes) {
     while(bytes) {
         uint64_t start=now_us();
         ssize_t part=write(disk.fd,ptr,bytes);
@@ -103,6 +110,9 @@ static bool send_data(unsigned bytes) {
         bytes-=part;ptr+=part;
     }
     return true;
+}
+static bool send_data(unsigned bytes) {
+    return send_from((unsigned char *)out,bytes);
 }
 /* Little-endian, planar I420 and interleaved PCM16. Time is
  * expressed in exact PCM sample frames, with no 15 fps rounding drift.
@@ -161,19 +171,26 @@ static bool write_index(void) {
     }
     return !at || send_data(at);
 }
-/* Carry at most one tail across packets. The first 512 bytes contain
- * the provisional header. All later bulk writes start on 64 KiB
- * boundaries, reducing short transfers at FAT cluster boundaries. */
+/* Two windows let us advance the start of the pending tail in place.
+ * Keep the file offset aligned after the first (header-sized) prefix.
+ * On an I/O error do not consume any bytes: seal_tail can still recover
+ * the committed part of this range without including the newest packet. */
 static bool stage(unsigned bytes) {
     unsigned have=disk.pending+bytes;
     unsigned prefix=disk.size==disk.pending?HDR:0;
     unsigned flush=(have+prefix)&~(BATCH-1u);
     if(flush) {
         flush-=prefix;
-        if(!send_data(flush))return false;
+        if(!send_from((unsigned char *)out+disk.offset,flush))return false;
         ++disk.bursts;
         have-=flush;
-        if(have)memmove(out,(unsigned char *)out+flush,have);
+        disk.offset+=flush;
+        if(!have)disk.offset=0;
+        else if(disk.offset+BATCH>WINDOW) {
+            memmove(out,(unsigned char *)out+disk.offset,have);
+            disk.copied+=have;
+            disk.offset=0;
+        }
     }
     disk.pending=have;
     return true;
@@ -181,18 +198,26 @@ static bool stage(unsigned bytes) {
 static void seal_tail(void) {
     if(!disk.pending)return;
     unsigned done=disk.size-disk.pending;
-    /* A failed batch may contain the end of previously accepted
-     * packets. Retry only that prefix of the still-intact buffer. */
-    bool positioned=!disk.err || lseek(disk.fd,HDR+done,SEEK_SET)==(off_t)(HDR+done);
-    if(!positioned || !send_data(disk.pending)) {
-        while(disk.n && disk.size>done) {
-            --disk.n;
-            bool picture=(disk.key[disk.n>>3]&(1u<<(disk.n&7)))!=0;
-            disk.size-=SMALL+(picture?I420:0);
-            if(picture)--disk.full;
+    /* A failed large write can leave a prefix of an earlier, accepted
+     * packet unwritten. Retry just those accepted bytes once in smaller
+     * pieces. Never count the failed new packet or clear the error. */
+    unsigned char *tail=(unsigned char *)out+disk.offset;
+    if(!disk.err && send_from(tail,disk.pending))done=disk.size;
+    else if(lseek(disk.fd,HDR+done,SEEK_SET)==(off_t)(HDR+done)) {
+        while(done<disk.size) {
+            unsigned take=disk.size-done;
+            if(take>32768)take=32768;
+            if(!send_from(tail,take))break;
+            done+=take;tail+=take;
         }
     }
-    disk.pending=0;
+    while(disk.n && disk.size>done) {
+        --disk.n;
+        bool picture=(disk.key[disk.n>>3]&(1u<<(disk.n&7)))!=0;
+        disk.size-=SMALL+(picture?I420:0);
+        if(picture)--disk.full;
+    }
+    disk.pending=disk.offset=0;
 }
 static bool close_file(void) {
     if(disk.fd<0)return !disk.err;
@@ -258,7 +283,7 @@ static bool open_file(void) {
             if(errno==EEXIST)continue;
             return failure(errno);
         }
-        disk.n=disk.size=disk.pending=0;
+        disk.n=disk.size=disk.pending=disk.offset=0;
         if(!disk.files)disk.first=idn;
         memset(disk.key,0,sizeof(disk.key));
         if(!header(false))return false;
@@ -267,32 +292,42 @@ static bool open_file(void) {
     }
     return failure(EEXIST);
 }
-/* One lookup per pixel, generated once in TWL RAM. 8-bit Y and
- * 10-bit lanes for U and V let us average four samples in a word.
- * The two spare bits per chroma lane prevent carries into the next. */
+/* Split RGB555 after the low three green bits. Together the tables take
+ * 1536 bytes, small enough to stay hot between source and destination rows.
+ * Each entry contributes 12 bits of Y (4 fractional), then 10 bits each
+ * for U and V. Per-lane biases keep both contributions nonnegative.
+ * The largest complete chroma sum is 4*240+2, below the 10-bit carry. */
+static unsigned lut(unsigned y,int u,int v) {
+    return y | ((unsigned)u<<12) | ((unsigned)v<<22);
+}
 static void make_colours(void) {
-    for(unsigned i=0;i<32768;++i) {
-        int r=(i&31)*255/31,g=((i>>5)&31)*255/31,b=(i>>10)*255/31;
-        unsigned y=16+((66*r+129*g+25*b+128)>>8);
-        unsigned u=128+((-38*r-74*g+112*b+128)>>8);
-        unsigned v=128+((112*r-94*g-18*b+128)>>8);
-        colours[i]=y|(u<<8)|(v<<18);
+    for(unsigned i=0;i<256;i++) {
+        int r=(i&31)*255/31,g=((i>>5)*8)+(i>>7);
+        colours[i]=lut((66*r+129*g+8)/16,64+((-38*r-74*g+128)>>8),32+((112*r-94*g+128)>>8));
+    }
+    for(unsigned i=0;i<128;i++) {
+        int g=(i&3)*66,b=(i>>2)*255/31;
+        colours[256+i]=lut(16*16+8+((129*g+25*b)/16),64+((-74*g+112*b+128)>>8),96+((-94*g-18*b+128)>>8));
     }
 }
-static void convert420(unsigned char *p,const uint32_t *src) {
+static inline unsigned lookup(const uint32_t *low,const uint32_t *high,unsigned pixel) {
+    return low[pixel&255]+high[(pixel>>8)&127];
+}
+static void convert420(unsigned char *restrict p,const uint32_t *restrict src) {
     unsigned char *u=p+W*H,*v=u+W*H/4;
+    const uint32_t *low=colours,*high=low+256;
     for(unsigned y=0;y<H;y+=2) {
         uint16_t *row0=(uint16_t *)(void *)(p+y*W);
         uint16_t *row1=row0+W/2;
         for(unsigned x=0;x<W/2;x++) {
             uint32_t a=src[x],b=src[W/2+x];
-            unsigned l=colours[a&32767],r=colours[(a>>16)&32767];
-            unsigned m=colours[b&32767],n=colours[(b>>16)&32767];
-            row0[x]=(uint16_t)((l&255)|(r<<8));
-            row1[x]=(uint16_t)((m&255)|(n<<8));
-            unsigned chroma=(l&~255u)+(r&~255u)+(m&~255u)+(n&~255u)+(2u<<8)+(2u<<18);
-            *u++=(unsigned char)(chroma>>10);
-            *v++=(unsigned char)(chroma>>20);
+            unsigned l=lookup(low,high,a),r=lookup(low,high,a>>16);
+            unsigned m=lookup(low,high,b),n=lookup(low,high,b>>16);
+            row0[x]=(uint16_t)(((l>>4)&255)|((r&0xff0)<<4));
+            row1[x]=(uint16_t)(((m>>4)&255)|((n&0xff0)<<4));
+            unsigned chroma=(l&~4095u)+(r&~4095u)+(m&~4095u)+(n&~4095u)+(2u<<12)+(2u<<22);
+            *u++=(unsigned char)(chroma>>14);
+            *v++=(unsigned char)(chroma>>24);
         }
         src+=W;
     }
@@ -309,7 +344,7 @@ static bool append(const Packet *src) {
     unsigned bytes=src->video?I420:0;
     unsigned cost=(SMALL+bytes)/512+1;
     if(cost>disk.budget)return failure(ENOSPC);
-    unsigned char *p=(unsigned char *)out+disk.pending;
+    unsigned char *p=(unsigned char *)out+disk.offset+disk.pending;
     chunk(p,"00dc",bytes);
     if(bytes) {
         uint64_t start=now_us();
@@ -355,6 +390,7 @@ static bool writer_step(void) {
         return true;
     }
     close_file();
+    disk.finishedUs=now_us();
     put(&q.done,1);
     return false;
 }
@@ -385,7 +421,7 @@ void rec_init(void) {
     static const unsigned choices[]={96,80,64,48,32,16,8};
     for(unsigned j=0;j<sizeof(choices)/sizeof(choices[0]);j++) {
         unsigned n=choices[j];
-        size_t len=n*sizeof(Packet)+BIG+BATCH+32+32768*4;
+        size_t len=n*sizeof(Packet)+BIG+WINDOW+32+TABLE*4;
         void *test=malloc(len+256*1024);
         if(!test)continue;
         free(test);
@@ -393,7 +429,7 @@ void rec_init(void) {
         if(!ring)continue;
         capacity=n;
         out=(uint32_t *)(((uintptr_t)(ring+n)+31)&~(uintptr_t)31);
-        colours=out+(BIG+BATCH)/4;
+        colours=out+(BIG+WINDOW)/4;
         make_colours();
         break;
     }
@@ -404,6 +440,11 @@ static void check_prepare(bool wait) {
     if(!warming || (!wait && !get(&warmed)))return;
     join_thread();
     warming=false;
+    if(bookingIO){
+        bookingIO=false;timer_commit();
+        if(q.started)begin_thread(false);
+        return;
+    }
     log_event("SD_PREP ch=%u time_us=%u free_mib=%lu errno=%u queued=%u",
               channel,warmCost,(unsigned long)(preparedBytes>>20),warmError,q.started?get(&q.put):0);
     if(q.started)begin_thread(false);
@@ -411,7 +452,7 @@ static void check_prepare(bool wait) {
 static void stop_input(unsigned end,const char *reason) {
     if(!q.active)return;
     q.active=false;
-    q.end=end;q.reason=reason;
+    q.end=end;q.reason=reason;q.stopUs=now_us();
     put(&q.stop,1);
     ++revision;
 }
@@ -431,6 +472,14 @@ static void reap(void) {
               q.channel,disk.cached,disk.spaceUs,disk.openUs,disk.firstUs,disk.bursts,disk.calls,
               disk.maxIo,disk.full?disk.colourUs/disk.full:0,disk.maxColour,
               (unsigned long)(disk.elapsed?disk.ioBytes*1000000ULL/disk.elapsed/1024:0));
+    uint64_t span=disk.finishedUs>q.startUs?disk.finishedUs-q.startUs:0;
+    uint64_t drain=disk.finishedUs>q.stopUs?disk.finishedUs-q.stopUs:0;
+    log_event("REC_RATE ch=%u batch_kib=%u table_bytes=%u copy_kib=%u total_ms=%lu drain_ms=%lu "
+              "wall_kib_s=%lu image_pct10=%u io_ms=%lu colour_ms=%lu",
+              q.channel,BATCH/1024,TABLE*4,disk.copied/1024,(unsigned long)(span/1000),(unsigned long)(drain/1000),
+              (unsigned long)(span?disk.total*1000000ULL/span/1024:0),
+              disk.saved?(unsigned)((uint64_t)disk.full*1000/disk.saved):0,
+              (unsigned long)(disk.elapsed/1000),(unsigned long)(disk.colourUs/1000));
     log_event("REC_END ch=%u result=%s reason=%s first=%06u last=%06u files=%u packets=%u "
               "saved=%u seconds=%u images=%u thin=%u hold=%u spare_pcm=%u peak_q=%u "
               "write_max_us=%u over100ms=%u bytes_hi=%lu bytes_lo=%lu errno=%u",
@@ -442,7 +491,10 @@ static void reap(void) {
 void rec_poll(void) {
     /* A free-cluster scan took seconds on the test SD. Warm it once in
      * spare LIVE cycles, after the diagnostic log has switched to RAM. */
-    if(!scanned && !q.started && ring) {
+    if(!warming && !q.started && timer_pending()){
+        bookingIO=warming=true;put(&warmed,0);begin_thread(true);
+    }
+    if(!warming && !scanned && !q.started && ring) {
         scanned=warming=true;
         put(&warmed,0);
         begin_thread(true);
@@ -471,6 +523,7 @@ void rec_poll(void) {
 }
 void rec_toggle(void) {
     uint64_t t=stream_ticks();
+    if(timer_pending())return;
     if((lastKey && t-lastKey<LIVE_TPS/3) || (q.started && !q.active))return;
     lastKey=t;
     if(q.active) { stop_input(REC_SAVED,"START");return; }
@@ -485,7 +538,7 @@ void rec_toggle(void) {
     atomic_init(&q.number,0);atomic_init(&q.stop,0);atomic_init(&q.done,0);
     memset(&disk,0,sizeof(disk));disk.fd=-1;
     q.channel=channel;q.delay=avsync_ms();q.remote=station(channel)->remote;
-    q.reportAt=450;
+    q.reportAt=450;q.startUs=now_us();
     q.active=q.started=true;
     notice=(RecView){0};
     ++revision;
@@ -493,11 +546,26 @@ void rec_toggle(void) {
               channel,W,H,RATE,SAMPLES,capacity,TARGET,avsync_ms());
     if(!warming)begin_thread(false);
 }
+bool rec_timer_start(void) {
+    if(q.started)return false;
+    lastKey=0;rec_toggle();
+    return q.active;
+}
+bool rec_timer_stop(void) {
+    if(!q.started || !q.active)return false;
+    stop_input(REC_SAVED,"TIMER");
+    return true;
+}
 void rec_video(const uint32_t *frame) {
     if(!q.active || q.picture || get(&q.problem))return;
     unsigned n=get(&q.put),depth=n-get(&q.get);
     if(depth>=capacity){stop_input(REC_SLOW,"QUEUE");return;}
-    if((depth>=capacity/2 && (n&1)) || (depth>=capacity*3/4 && (n&3))) {
+    /* Ease into thinning on a sustained backlog. Continue to store
+     * every PCM block and retain the emergency tier for slow cards. */
+    unsigned load=depth*8/capacity;
+    bool drop=load>=7?(n&3)!=0:load>=6?(n&1)!=0:
+              load>=5?(n%3)==2:load>=4?(n&3)==3:false;
+    if(drop) {
         ++q.thinned;
         return;
     }
@@ -531,6 +599,8 @@ void rec_finish(const char *reason) {
         show_saving();
         check_prepare(true);
     }
+    /* A lid close or stream error may arrive between input and rec_poll. */
+    if(timer_pending()){timer_io();timer_commit();}
     if(!q.started)return;
     stop_input(REC_SAVED,reason);
     show_saving();

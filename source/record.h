@@ -13,6 +13,8 @@ void rec_init(void);
 void rec_release(void);
 void rec_channel(unsigned channel);
 void rec_toggle(void);
+bool rec_timer_start(void);
+bool rec_timer_stop(void);
 bool rec_busy(void);
 void rec_audio(const uint32_t *l,const uint32_t *r);
 void rec_video(const uint32_t *frame);

@@ -14,8 +14,9 @@ uint64_t now_us(void) {
 }
 bool user_stop(void) {
     scanKeys();
-    return pmShouldReset() || (keysHeld()&KEY_LID) || ((keysHeld()&KEY_B) && !game_owns_b());
+    return pmShouldReset() || (keysHeld()&KEY_LID) || ((keysHeld()&KEY_B) && !game_owns_b() && !reserve_owns_b());
 }
+bool area_shortcut(void){return (keysHeld()&KEY_A)!=0;}
 bool slot_empty(void) {
     return scfgIsPresent() && (REG_SCFG_MC & SCFG_MC_IS_EJECTED);
 }

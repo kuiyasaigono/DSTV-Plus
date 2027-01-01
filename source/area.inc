@@ -78,7 +78,8 @@ void area_progress(unsigned pass,unsigned index,unsigned count,unsigned ch,unsig
  fillbox(25,143,206,6,INK);
  fillbox(25,143,count?206*(pass==1?index:ready)/count:0,6,MINT);
  snprintf(text,sizeof(text),"取得済み %u / %u局    Ｂ 中止",ready,count);
- mid(128,162,WHITE,text);
+ mid(128,156,WHITE,text);
+ mid(128,175,MINT,pass==2?"Ａ 再取得を終了":area_first_only()?"全局を１周したら終了":"Ａ １周だけ取得");
  publish(top);
  unsigned old=page;
  page=GRID_PAGE;rows=chosen(ch)>6;show_epg(ch);page=old;
@@ -121,7 +122,7 @@ void boot_frame(unsigned frame){
  mid(128,126,WHITE,localities[areaID].name);
  mid(128,146,MINT,"Ａ 進む   Ｘ 地域   Ｙ 再生");
  mid(128,165,WHITE,autoGuide?"番組表を自動取得   Ｂ 省略":"Ｌ 全局取得   Ｂ スキップ");
- mid(128,11,GRAY,"DSTV+ 1.17    公開版");
+ mid(128,11,GRAY,"DSTV+ 1.21    公開版");
  publish(bottom);
 }
 static void game_help(void){
@@ -174,7 +175,8 @@ static void animate_panel(unsigned ch){
  if(page==GAMES_PAGE)return;
  if(pulse && page==DIAL_PAGE && pressedX>=198 && pressedY>=43 && pressedY<81 && (pulse&1))
   centre_skin(SK_PRESS+cc_position(),227,61);
- if(pulse && page==DIAL_PAGE && pressedX<198 && pressedY>=16 && chosen(ch) && (pulse&1)){
+ if(pulse && page==DIAL_PAGE && pressedX<198 && pressedY>=16 && chosen(ch) && (pulse&1) &&
+    !(live && cc_position()==CC_LOWER && cc_rows() && chosen(ch)>6)){
   unsigned k=chosen(ch)-1;
   centre_skin(SK_POINTER,33+(k%3)*63,38+(k/3)*44);
  }

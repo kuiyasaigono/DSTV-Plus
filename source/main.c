@@ -6,6 +6,7 @@
 #include <string.h>
 #include <errno.h>
 #include "player.h"
+#include "schedule.h"
 #include "ui.h"
 
 _Static_assert(NUM_STATES==NUM_PHASES,"state labels");
@@ -23,6 +24,14 @@ static unsigned page,selected=21,target,revision,guideLine,rows,offset,assignKey
 static bool soundEffects=true,askReplay,autosearch,live,viewing,detailMode;
 static unsigned announced,browseCh;
 static bool peekNext,askWalk;
+static uint64_t reserveUntil;
+static const char *reserveNote;
+static void reserve_begin(void);
+static void reserve_draw(void);
+static void reserve_reset(void);
+static bool timer_button(unsigned x,unsigned y){
+ return (x<63 && y<16) || (x>=198 && y>=118 && y<143);
+}
 static unsigned chosen(unsigned ch);
 static void fillbox(int x,int y,int w,int h,unsigned col){
  if(x<0 || x+w>256 || y<0 || y+h>192)return;
@@ -200,17 +209,24 @@ static void bar(unsigned ch,const LiveView *v){
  char s[48];RecView q=rec_view();
  if(!v){snprintf(s,sizeof(s),"Ａ %02uch  Ｘ 検索",ch);header(s);return;}
  clock_face();
+ if(reserveNote && stream_ticks()<reserveUntil){
+  mid(129,2,YELLOW,reserveNote);return;
+ }
  if(v->syncPanel){
   if(v->syncPanel==1)snprintf(s,sizeof(s),"音声  %4u ms",avsync_ms());
   else snprintf(s,sizeof(s),"%s",v->syncPanel==2?"録画中は変更不可":"メモリ不足");
  }else if(q.state==REC_ACTIVE || q.state==REC_STARTING){
-  snprintf(s,sizeof(s),"録画  %02u:%02u  %02uch",q.seconds/60,q.seconds%60,ch);
+  snprintf(s,sizeof(s),timer_active()?"予約録画 %02u:%02u %02uch":"録画  %02u:%02u  %02uch",q.seconds/60,q.seconds%60,ch);
  }else if(q.state==REC_SAVING)strcpy(s,"録画を保存中");
  else if(q.state==REC_SAVED)snprintf(s,sizeof(s),"保存  R%06u",q.number);
  else if(q.state==REC_FULL)strcpy(s,"空き容量不足");
  else if(q.state==REC_SLOW)strcpy(s,"書込遅延で録画停止");
  else if(q.state>REC_SAVED)strcpy(s,"録画できません");
- else if(v->marked)strcpy(s,"マークを記録");
+ else if(timer_waiting(ch)){
+  Booking b=timer_item(timer_next());
+  time_t start=b.start+timer_offset(b.clock);struct tm t={0};localtime_r(&start,&t);
+  snprintf(s,sizeof(s),"%s待機 %02d:%02d %02uch",b.clock?"放送":"本体",t.tm_hour,t.tm_min,ch);
+ }else if(v->marked)strcpy(s,"マークを記録");
  else if(v->muted)snprintf(s,sizeof(s),"%02uch    消音",ch);
  else snprintf(s,sizeof(s),"%02uch   音量 %u  %s",ch,v->gain,v->sequential?"SEQ":"");
  mid(129,2,WHITE,s);
@@ -296,16 +312,16 @@ static void dial(unsigned ch,const LiveView *v){
  centre_skin(SK_ANT+(v && v->signal==10?6:0),227,29);
  centre_skin(SK_CTRL+cc_position(),227,61);
  centre_skin(SK_CTRL+5,227,98);
- if(extended || unfold || rec_busy()){
-  if(v && rec_busy())shortcut(119,"停止");
-  else if(v)shortcut(119,"●録画");
-  else shortcut(119,"検索");
-  shortcut(156,"再生");
- }
+ /* These hit targets share exactly the same strip as press_panel().
+  * Nothing can cover them, including a three-line lower caption. */
+ fillbox(198,118,58,74,extended?YELLOW:INK);
+ keycap(199,118,56,25,"予約");
+ keycap(199,143,56,24,v?(rec_busy()?"停止":"●録画"):"検索");
+ keycap(199,167,56,25,"再生");
+ if(extended || rec_busy())fillbox(198,143,3,24,rec_busy()?RED:YELLOW);
  if(v && cc_position()==CC_LOWER && cc_rows()){
-  unsigned h=cc_rows();
-  fillbox(0,127,256,65,BLACK);
-  for(unsigned i=0;i<h;i++)memcpy(pixels+(130+i)*256,(const uint16_t*)cc_pixels()+i*256,512);
+  fillbox(0,127,198,65,BLACK);
+  cc_lower_blit(pixels+130*256+3);
  }
 }
 bool remote_progress(void){
@@ -466,6 +482,7 @@ static void panel_ui(unsigned ch,const LiveView *v){
  animate_panel(ch);
 }
 void stream_show(const LiveView *v){
+ if(reserve_active()){reserve_draw();return;}
  panel_ui(v->ch,v);
     publish(bottom);
 }
@@ -484,9 +501,10 @@ unsigned remote_activity(void){
 unsigned remote_speed(void){return speeds[speedIndex];}
 unsigned remote_change(void){if(motion_tick())++revision;return revision+guide_revision();}
 void remote_begin(unsigned ch){
+ reserve_reset();reserveUntil=0;
  ui_se(SE_YAN_END);
  cursor.dest=0;
- remember_visit();pageSeen=0;unfold=false;selected=target=ch;page=DIAL_PAGE;browseCh=0;peekNext=false;live=true;announced=0;pulse=transition=0;++revision;
+ remember_visit();pageSeen=0;selected=target=ch;page=DIAL_PAGE;browseCh=0;peekNext=false;live=true;announced=0;pulse=transition=0;++revision;
 }
 static void assign(unsigned k,unsigned ch){
  page=ASSIGN_PAGE;assignKey=k;assignCh=ch?ch:selected;
@@ -563,25 +581,25 @@ static unsigned press_panel(unsigned x,unsigned y){
   if(n==5)return KEYMODE;
   return 0;
  }
+ if(live && timer_button(x,y)){
+  reserve_begin();return 0;
+ }
  if(y<16){
-  unfold=false;
   if(x>=194)page=x>=226?TOOLS_PAGE:CONFIG_PAGE;
   else if(live)return KEYMUTE;
   return 0;
  }
- if(live && cc_position()==CC_LOWER && cc_rows() && y>=127){return KEYCAPTION;}
+ if(live && cc_position()==CC_LOWER && cc_rows() && x<198 && y>=127){return KEYCAPTION;}
  if(x<198){
   unsigned col=x<65?0:x<128?1:2,k=1+3*((y-16)/44)+col;
   unsigned c=key_to_channel(k);
-  unfold=false;
   if(c)return tune(c);
   assign(k,0);return 0;
  }
  if(y<43){page=SET_PAGE;return 0;}
  if(y<81)return KEYCAPTION;
  if(y<118){browseCh=0;peekNext=false;page=live?INFO_PAGE:GRID_PAGE;rows=offset=0;detailMode=false;guide_refresh();return 0;}
- if(!extended && !unfold && !rec_busy()){unfold=true;return 0;}
- if(y<155){if(live)return KEYREC;autosearch=true;return KEYSTOP;}
+ if(y<167){if(live)return KEYREC;autosearch=true;return KEYSTOP;}
  askReplay=true;return KEYSTOP;
 }
 static unsigned touch_sound(unsigned old,unsigned x,unsigned y,unsigned result){
@@ -657,20 +675,22 @@ void show_step(const char *name,unsigned pct){
   for(unsigned y=134;y<142;y++)v[y*256+13+x]=c;
  }
 }
+static void reservation_status(char *s,size_t n);
 void render(const Report *r){
- menu_page();char s[48];live=false;
+ menu_page();char s[96];live=false;
  if(r->state==MENU){
   if(page==GAMES_PAGE){game_help();panel_ui(r->channel,NULL);publish(bottom);return;}
   blit(HELLO,256,192,0,0);
   mid(128,116,WHITE,localities[areaID].name);
-  mid(128,133,WHITE,extended?"Ｙ 再生   Ｌ 番組表":"Ｙ 再生  INFO 下をタッチで拡張");
+  mid(128,133,WHITE,"↑ 予約   Ｙ 再生   Ｌ 番組表");
   if(walked){
    unsigned total,now,next;
    guide_total(&total,&now,&next);
    snprintf(s,sizeof(s),"番組表 %u局   現在 %u   次 %u",total,now,next);mid(128,152,MINT,s);
-  }else mid(128,152,MINT,"DSTV+ 1.17  Ｌ 番組表の取得");
+  }else mid(128,152,MINT,"DSTV+ 1.21  Ｌ 番組表の取得");
   if(saveIssue)strcpy(s,"地域設定を保存できません");
   else if(cacheIssue)strcpy(s,"番組表を保存できません");
+  else if(timer_next()>=0 || timer_status()!=T_OK)reservation_status(s,sizeof(s));
   else if(r->saved && r->number && r->areaMs)snprintf(s,sizeof(s),"AV%06u.LOG   %u.%u 秒",r->number,r->areaMs/1000,r->areaMs/100%10);
   else if(r->saved && r->number)snprintf(s,sizeof(s),"AV%06u.LOG  保存済み",r->number);
   else strcpy(s,"番号をタッチして選局");
@@ -801,7 +821,7 @@ void replay_rest(void){threadSleep(2500);}
 unsigned replay_input(void){
  scanKeys();
  unsigned k=keysDown();
- if(pmShouldReset() || (keysHeld()&KEY_LID) || (k&KEY_B))return RB_BACK;
+ if(pmShouldReset() || timer_near() || (keysHeld()&KEY_LID) || (k&KEY_B))return RB_BACK;
  if(!k)return 0;
  ui_se(1);
  if(k&(KEY_A|KEY_START))return RB_PAUSE;
@@ -830,7 +850,7 @@ static void library(void){
  list_screen(items,n,choice,0);
  while(pmMainLoop()){
   threadWaitForVBlank();scanKeys();unsigned k=keysDown();
-  if(keysHeld()&KEY_LID)break;
+  if((keysHeld()&KEY_LID) || timer_near())break;
   if(!k)continue;
   if(error<0){error=0;list_screen(items,n,choice,0);continue;}
   if(k&KEY_B)break;
@@ -861,10 +881,15 @@ static void library(void){
  }
  free(items);ui_se(2);
 }
+/* Keep -O2 on the live renderer. Use compact code for the menu-only editors. */
+#pragma GCC push_options
+#pragma GCC optimize ("Os")
+#include "reserve.inc"
+#pragma GCC pop_options
 #include "startup.inc"
 static int setup_help(enum PackStatus result,bool sd){
  consoleDemoInit();
- iprintf("\n  DSTV+ 1.17\n  ---------------------------\n\n");
+ iprintf("\n  DSTV+ 1.21\n  ---------------------------\n\n");
  if(!sd)iprintf("  Cannot mount the 3DS SD.\n  TWL mode and SD required.\n");
  else{
   static const char *const why[]={"OK","File not found","Cannot read file","Wrong version","File damaged","Incompatible card data"};
@@ -891,11 +916,19 @@ int main(void) {
  Report r={.state=MENU,.stage="READY",.channel=selected};
  apply_area(SKYTREE);boot_frame(0);errno=0;
  if(!atlas_start()){fillbox(0,0,256,192,BLACK);mid(128,86,WHITE,"メモリ不足");publish(top);while(pmMainLoop()){threadWaitForVBlank();scanKeys();if(keysDown()&(KEY_B|KEY_START))break;}return 1;}
- read_style();load_scores();words_init();book=calloc(CAPTURED,sizeof(*book));intro(&r);
+ timer_load();timer_idle();read_style();load_scores();words_init();book=calloc(CAPTURED,sizeof(*book));intro(&r);
  unsigned refresh=0;
  while(pmMainLoop()){
   threadWaitForVBlank();scanKeys();
   unsigned k=keysDown();
+  timer_idle();
+  unsigned automatic=(keysHeld()&KEY_LID)?0:timer_arm();
+  if(automatic){
+   if(page==GAMES_PAGE)save_scores();
+   memo_release();viewing=false;r.state=MENU;page=DIAL_PAGE;
+   transition=pulse=cursor.dest=0;askReplay=askWalk=askArea=autosearch=false;
+   selected=automatic;k=KEY_A;
+  }
   if(r.state!=MENU){
    if((k&KEY_X) && r.previewCh){viewing=!viewing;render(&r);continue;}
    if(!(k&(KEY_B|KEY_A|KEY_TOUCH)))continue;
@@ -912,6 +945,13 @@ int main(void) {
   if(!(keysHeld()&KEY_TOUCH))memo_release();
   if(k&KEY_B){if(!page)break;if(!yan_back()){panel_return();ui_se(SE_BACK);}refresh=0;continue;}
   if(k&KEY_START)break;
+  bool openTimer=page==DIAL_PAGE && (k&KEY_UP);
+  if(page==DIAL_PAGE && (k&KEY_TOUCH)){
+   touchPosition t;touchRead(&t);openTimer=timer_button(t.px,t.py);
+  }
+  if(openTimer){
+   ui_se(SE_BUTTON);reserve_menu();refresh=0;continue;
+  }
   unsigned action=0,prior=selected;
   if(k&KEY_TOUCH){
    touchPosition p;touchRead(&p);action=remote_touch(p.px,p.py);
@@ -930,7 +970,8 @@ int main(void) {
    page=DIAL_PAGE;autosearch=false;
    if(scan)cursor.dest=0;
    else if(cursor.dest)cursor.start=UINT64_MAX;
-   run_receiver(&r,scan?0:selected,!(keysHeld()&KEY_R));
+   run_receiver(&r,scan?0:selected,automatic || !(keysHeld()&KEY_R));
+   timer_reset_arm();timer_idle();
    cursor.dest=0;save_style();
    if(r.saved){
     int updated=guide_store(areaID);

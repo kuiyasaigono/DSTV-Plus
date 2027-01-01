@@ -4,7 +4,7 @@
 
 static uint16_t *tiles,*pictureLut;
 static unsigned design,brightness=2,intensity,enlarge;
-static bool dusk,styleDirty,noteFreeze,outputBoost,extended,unfold;
+static bool dusk,styleDirty,noteFreeze,outputBoost,extended;
 static unsigned char visited[10];
 static bool unpack_graphics(const uint16_t *p,unsigned lenWords,uint16_t *dest,unsigned total){
  const uint16_t *end=p+lenWords;

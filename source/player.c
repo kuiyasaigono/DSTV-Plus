@@ -1,6 +1,7 @@
 #include <string.h>
 #include <stdio.h>
 #include "player.h"
+#include "schedule.h"
 
 enum { FRAME_PERIOD=(LIVE_TPS+7)/15, MAX_EARLY=2, MAX_PROBES=4 };
 _Static_assert(PCM_PREFILL+MAX_EARLY+3<PCM_SLOTS,"allow early PCM pulls");
@@ -522,6 +523,12 @@ static enum PlayerExit playback_loop(Report *r,unsigned *next) {
          * just after a refill and never during an audio phase probe. */
         bool draw=t>=display || s.gainChanges!=prevGain || s.toggles!=prevMode;
         rec_poll();
+        if(timer_active() && !rec_busy())timer_result(r->channel);
+        if(!s.action && !s.look && s.due>t && s.due-t>LIVE_TPS/180){
+            int action=timer_service(r->channel,s.signals==10 && avsync_primed(),t);
+            if(action<0)return PLAY_STOP;
+            if(action>0){*next=(unsigned)action;return PLAY_CHANGE;}
+        }
         if(syncRev!=s.syncRev || remoteRev!=remote_change())draw=true;
         if(panelRev!=cc_revision() || recRev!=rec_revision())draw=true;
         t=stream_ticks();
@@ -597,9 +604,13 @@ enum PlayerExit play_channel(Report *r,unsigned *next,bool switched) {
     ui_se(SE_YAN_END);
     uint64_t elapsed=stream_ticks()-s.start;
     activity(0,s.start+elapsed);
-    rec_finish(reason==PLAY_CHANGE?"RETUNE":reason==PLAY_STOP?"STOP":"ERROR");
-    avsync_end();
+    /* Settle the control port before an SD backlog can consume the
+     * remaining reply timeout. Do not retune over an outstanding reply. */
     cc_finish(reason==PLAY_CHANGE);
+    if(reason==PLAY_CHANGE && (guide_busy() || guide_fault())){s.error="GUIDE";reason=PLAY_ERROR;}
+    rec_finish(reason==PLAY_CHANGE?"RETUNE":reason==PLAY_STOP?"STOP":"ERROR");
+    timer_result(r->channel);
+    avsync_end();
     unsigned avg10=elapsed?(unsigned)((uint64_t)s.frames*10u*LIVE_TPS/elapsed):0;
     report_stats(r,msec(elapsed),avg10);
     r->rounds=s.frames;

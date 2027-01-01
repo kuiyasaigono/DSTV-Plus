@@ -4,9 +4,23 @@ _Static_assert(TICK_FREQ==LIVE_TPS && PCM_TIMER%32==0, "check PCM clock");
 _Static_assert(PCM_TIMER==352 && PCM_WORDS*4==3200, "stereo source layout");
 
 uint64_t stream_ticks(void) { return tickGetCount(); }
+static unsigned editHeld;
+bool reserve_owns_b(void){return reserve_active() || (editHeld&KEY_B)!=0;}
 unsigned stream_buttons(void) {
     scanKeys();
     unsigned k=keysHeld();
+    /* Route modal input before the TV controls. A held B or direction
+     * must not escape into the channel, volume, or stop actions. */
+    if(reserve_active()){
+        if(pmShouldReset() || (k&KEY_LID))return KEYSTOP;
+        unsigned down=keysDown();touchPosition p={0};
+        if(down&KEY_TOUCH)touchRead(&p);
+        reserve_controls(down,k,p.px,p.py);
+        editHeld=k;
+        return 0;
+    }
+    editHeld&=k;
+    k&=~editHeld;
     static unsigned gameHeld;
     bool gaming=game_keys(keysDown() & ~KEY_TOUCH);
     if(!gaming && (keysDown()&KEY_B))gaming=yan_back();
@@ -24,6 +38,7 @@ unsigned stream_buttons(void) {
         touchPosition pos;touchRead(&pos);memo_drag(pos.px,pos.py);
     }else memo_release();
     held=(k&KEY_TOUCH)!=0;
+    if(reserve_active()){editHeld=k;return 0;}
     if(touch)return touch;
     if(gaming || game_keys(0))return (pmShouldReset() || (k&KEY_LID))?KEYSTOP:0;
     if(keysDown()&(KEY_X|KEY_Y|KEY_SELECT|KEY_START|KEY_A|KEY_LEFT|KEY_RIGHT|KEY_UP|KEY_DOWN))

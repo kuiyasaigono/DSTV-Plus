@@ -35,7 +35,7 @@ static bool region_menu(void){
  while(pmMainLoop()){
   threadWaitForVBlank();scanKeys();
   unsigned k=keysDown();
-  if((keysHeld()&KEY_LID) || (k&KEY_B)){autoGuide=initial;return false;}
+  if(timer_near() || (keysHeld()&KEY_LID) || (k&KEY_B)){autoGuide=initial;return false;}
   if(!k)continue;
   if(k&KEY_TOUCH){
    touchPosition t;touchRead(&t);
@@ -88,7 +88,7 @@ static void intro(Report *r){
   threadWaitForVBlank();scanKeys();
   unsigned k=(keysDown()|shortcuts)&~launchHeld;
   shortcuts=0;launchHeld&=keysHeld();
-  if((keysHeld()&KEY_LID) || (k&KEY_B)){skip=true;break;}
+  if(timer_near() || (keysHeld()&KEY_LID) || (k&KEY_B)){skip=true;break;}
   if(k&KEY_Y){askReplay=true;skip=true;break;}
   if(k&KEY_X){config=true;break;}
   if(k&KEY_L){force=true;config=false;break;}
@@ -96,7 +96,7 @@ static void intro(Report *r){
  }
  ui_se(SE_OFF);
  if(!skip && config && !pmShouldReset() && !region_menu())skip=true;
- if(!skip && !pmShouldReset() && (autoGuide || force))acquire(r);
+ if(!skip && !pmShouldReset() && !timer_near() && (autoGuide || force))acquire(r);
  else if(!askReplay)walked=guide_recall(areaID)>0;
  r->channel=selected;
  if(r->state==MENU)render(r);
