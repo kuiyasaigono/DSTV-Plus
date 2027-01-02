@@ -45,6 +45,30 @@
 3. PillowとNumPyがない場合は導入の確認が出ます。Yでセット内の `.dstv-venv` にインストールします。パッケージの取得時にはネット接続が必要です。カードデータの変換はPC内で行います。
 4. `OK` と表示されたら、セット内の `SD/DSTV/AV117.BIN` を確認します。変換後のサイズは **1,875,241バイト** です。同じ名前で別の内容のファイルがあれば上書きせず停止します。
 
+#### Macの場合
+
+`Prepare.cmd` はWindows専用です。Macでは「ターミナル」で次のコマンドを実行します。Python 3.10以上が必要です。`python3 --version` で確認し、ない場合は [python.org](https://www.python.org/downloads/macos/) から導入してください。
+
+1. `cd ` （最後に半角スペース）と入力し、展開した導入セットのフォルダーをターミナルにドラッグ＆ドロップしてReturnを押します。
+2. 初回だけ、PillowとNumPyをセット内の `.dstv-venv` にインストールします。ネット接続が必要です。
+
+   ```sh
+   python3 -m venv .dstv-venv
+   .dstv-venv/bin/python -m pip install -r requirements.txt
+   ```
+
+3. 手元の `.nds` を変換します。`"path/to/DS-TV_UNSJ01_00.nds"` は自分のファイルの場所に置き換えます。ファイルをターミナルにドラッグ＆ドロップしても入力できます（その場合、前後の `"` は不要です）。
+
+   ```sh
+   .dstv-venv/bin/python DSTV-Prepare-1.17.pyz "path/to/DS-TV_UNSJ01_00.nds" --out SD
+   ```
+
+4. `OK` と表示されたら、できたファイルを確認します。
+
+   ```sh
+   .dstv-venv/bin/python DSTV-Prepare-1.17.pyz --check SD/DSTV/AV117.BIN
+   ```
+
 <details>
 <summary>コマンドで変換する場合（Windows、macOS、Linux）</summary>
 
