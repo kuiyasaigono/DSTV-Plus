@@ -5,6 +5,11 @@ DSTV+ 1.21  公開版
 1. ZIPの中身をすべて展開します。Python 3.12を推奨します。
 2. 自分のDSテレビの .nds（UNSJ01 rev.0）を Prepare.cmd にドロップします。
    Pillow と NumPy がない場合は、Yでこのフォルダー専用に導入できます。
+   Macでは Prepare.cmd を使えません。ターミナルでこのフォルダーに移動し、次を実行します。
+     python3 -m venv .dstv-venv
+     .dstv-venv/bin/python -m pip install -r requirements.txt
+     .dstv-venv/bin/python DSTV-Prepare-1.17.pyz "自分の.ndsの場所" --out SD
+   詳しくはREADME.mdの「Macの場合」を参照してください。
 3. 完了したら、SDフォルダーの中にできた DSTV を本体SDの一番上にコピーします。
    確認するファイルは SD:/DSTV/AV117.BIN です。ROMをコピーする必要はありません。
 4. DSTV-Plus-v1.21-public.cia を本体SDにコピーし、FBIなどでインストールします。
