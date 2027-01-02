@@ -1,0 +1,3 @@
+5b6c9f34adfa31f250af4151da11bfb93b8ac9de0ee9d14aa7592c97256bc1eb  DSTV-Plus-v1.24-kit.zip
+b60b92b95dbffb2586035600988fe03d269dbcf18b6352af572b91bab60e72b0  DSTV-Plus-v1.24-public.cia
+e4c1893be94a65048f263278050b76d430f5c17720812da2b83dc3fc9e905ade  DSTV-Prepare-1.17.pyz
