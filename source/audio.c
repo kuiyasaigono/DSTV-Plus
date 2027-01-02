@@ -46,7 +46,7 @@ unsigned stream_buttons(void) {
     return ((pmShouldReset() || (k&(KEY_B|KEY_LID)))?KEYSTOP:0) |
         ((k&(KEY_L|KEY_R))?KEYMARK:0) | ((k&KEY_LEFT)?KEYDOWNCH:0) | ((k&KEY_RIGHT)?KEYUPCH:0) |
         ((k&KEY_SELECT)?KEYCAPTION:0) | ((k&KEY_A)?KEYRETRY:0) | ((k&KEY_Y)?KEYMODE:0) | ((k&KEY_X)?KEYMUTE:0) |
-        ((k&KEY_START)?KEYREC:0) | ((k&KEY_UP)?KEYLOUD:0) | ((k&KEY_DOWN)?KEYSOFT:0);
+        ((k&KEY_START)?(KEYREC|KEYREC_PAD):0) | ((k&KEY_UP)?KEYLOUD:0) | ((k&KEY_DOWN)?KEYSOFT:0);
 }
 
 void pcm_boot(void) {

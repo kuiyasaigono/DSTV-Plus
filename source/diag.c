@@ -43,7 +43,7 @@ static void create_log(Report *r) {
 /* Keep the diagnostic log in RAM, including errors, until both
  * sound channels have stopped. Reserve the startup plus the most recent
  * samples. A very long session still has its original and final totals. */
-enum { ROW_SIZE=896, KEEP_START=16, KEEP_TAIL=512, RAM_ROWS=KEEP_START+KEEP_TAIL };
+enum { ROW_SIZE=896, KEEP_START=16, KEEP_TAIL=512, RAM_ROWS=KEEP_START+KEEP_TAIL, KEEP_RECORDING=128 };
 typedef struct {
     uint64_t stamp;
     char text[ROW_SIZE];
@@ -52,12 +52,13 @@ typedef struct {
  * Reuse their memory for the log queue after entering begin_live(). */
 typedef union {
     uint32_t setup[0xb1200/4];
-    Deferred rows[RAM_ROWS];
+    Deferred rows[RAM_ROWS+KEEP_RECORDING];
 } ReceiverWork;
+_Static_assert(sizeof(ReceiverWork)==0xb1200,"keep receiver scratch size");
 static ReceiverWork *scratch;
 #define queue (scratch->rows)
 static bool buffering;
-static unsigned queued;
+static unsigned queued,retained;
 static char sd_buffer[8192];
 
 static void hold_log(void) {
@@ -65,7 +66,7 @@ static void hold_log(void) {
     log_event("BUFFER_BEGIN ch=%u policy=flush_after_stop keep_first=%u keep_last=%u",
               ui->channel,KEEP_START,KEEP_TAIL);
     if(log_ok()) {
-        queued=0;
+        queued=retained=0;
         buffering=true;
     }
 }
@@ -87,6 +88,16 @@ void log_event(const char *fmt, ...) {
     uint64_t stamp=now_us()-epoch;
     char tmp[ROW_SIZE];
     Deferred *row=buffering?&queue[index_of(queued)]:NULL;
+    /* Preserve important rows evicted by periodic stats. This uses the
+     * unused part of the receiver scratch space, never the SD during play. */
+    if(row && queued>=RAM_ROWS &&
+       (!strncmp(row->text,"REC_BEGIN ",10) || !strncmp(row->text,"REC_END ",8) ||
+        !strncmp(row->text,"REC_GAP ",8) || !strncmp(row->text,"REC_META ",9) ||
+        (!strncmp(row->text,"RX_",3) && strncmp(row->text,"RX_OBS ",7)) ||
+        !strncmp(row->text,"EPG_GENRE ",10) || !strncmp(row->text,"REC_FILE ",9) || !strncmp(row->text,"REC_TXT ",8) || !strncmp(row->text,"TIMER_",6))){
+        queue[RAM_ROWS+(retained%KEEP_RECORDING)]=*row;
+        ++retained;
+    }
     char *buf=row?row->text:tmp;
     va_list ap;
     va_start(ap,fmt);
@@ -110,15 +121,21 @@ static void flush_log(void) {
     if(!log_ok())return;
     uint64_t start=now_us();
     unsigned dropped=queued>RAM_ROWS?queued-RAM_ROWS:0;
+    unsigned kept=retained<KEEP_RECORDING?retained:KEEP_RECORDING;
     errno=0;
     FILE *f=fopen(logpath,"ab");
     if(!f){sd_fail();return;}
     setvbuf(f,sd_buffer,_IOFBF,sizeof(sd_buffer));
     for(unsigned i=0;i<queued && log_ok();++i) {
         if(i==KEEP_START && dropped) {
+            for(unsigned j=retained-kept;j<retained && log_ok();j++){
+                Deferred *r=&queue[RAM_ROWS+j%KEEP_RECORDING];
+                put_record(f,r->stamp,r->text);
+            }
+            if(!log_ok())break;
             i+=dropped;
             char hint[76];
-            snprintf(hint,sizeof(hint),"BUFFER_ROLL omitted=%u",dropped);
+            snprintf(hint,sizeof(hint),"BUFFER_ROLL omitted=%u protected=%u",dropped-kept,kept);
             put_record(f,queue[index_of(i)].stamp,hint);
             if(!log_ok())break;
         }
@@ -128,7 +145,7 @@ static void flush_log(void) {
     close_log(f);
     unsigned elapsed=(unsigned)(now_us()-start);
     if(log_ok())log_event("BUFFER_END stored=%u omitted=%u flush_us=%u",
-                            queued-dropped,dropped,elapsed);
+                            queued-dropped+kept,dropped-kept,elapsed);
     queued=0;
 }
 static void verify_log(void) {
@@ -408,7 +425,7 @@ static bool packet(unsigned tag,unsigned arg,uint32_t *resp,uint32_t *data) {
         case 0x1102: case 0x1201:
             if ((arg&255) || arg<(13u<<8) || arg>(62u<<8))return false;
             length=5;break;
-        
+
         case 0x1401: if(arg!=0x0800)return false; length=5;break;
         case 0x1402: if(arg!=0x6400)return false; length=6;break;
         case 0x1308: if(arg!=0)return false; length=7;break;
@@ -958,6 +975,13 @@ static enum Phase tune_live(unsigned ch) {
     if(!preroll())return PROBLEM;
     return DONE;
 }
+/* Called only after PCM has stopped and the shared port is drained.
+ * tune_live also attempts START on a rejected/unlocked fast switch. */
+enum Phase stream_reselect(unsigned channel){
+    if(stop())return CANCEL;
+    if(!buffering || !log_ok() || failed_addr || !cc_idle() || guide_fault())return PROBLEM;
+    return tune_live(channel);
+}
 /* Cold selection uses the requested station from the first START.
  * The former sweep of an unrelated station remains available via R.
  * The initial tune, warm stereo reads and FIFO checks are shared with
@@ -1043,6 +1067,7 @@ static enum Phase begin_live(unsigned requested) {
         flush_log();
         if(!log_ok())return SDFAIL;
         if(outcome==PLAY_TIMING)return CLOCKFAIL;
+        if(outcome==PLAY_NO_LOCK)return NO_LOCK;
         if(interrupted && outcome==PLAY_ERROR)return CANCEL;
         if(outcome==PLAY_STOP || interrupted) {
             interrupted=false;
@@ -1288,7 +1313,7 @@ void run_test(Report *r,unsigned channel) {
     epoch=now_us();
     render(r);
     create_log(r);
-    log_event("DSTV+ 1.21 TWL UNSJ01 rev0 run=%06u selected=%u (0=auto 63=area)",r->number,channel);
+    log_event("DSTV+ 1.24 TWL UNSJ01 rev0 run=%06u selected=%u (0=auto 63=area)",r->number,channel);
     log_event("CLOCK self_test=%s",clock_fault?"FAIL":"OK");
     log_event("Signal heuristic: register 32h equals 10 twice. AV results are candidates only.");
     if(log_ok()){

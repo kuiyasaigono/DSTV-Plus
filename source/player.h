@@ -11,8 +11,8 @@ enum { PCM_TIMER=352, PCM_SAMPLES=1600, PCM_WORDS=PCM_SAMPLES/2,
        PCM_SLOTS=12, PCM_PREFILL=5, AUDIO_PERIOD=PCM_SAMPLES*(PCM_TIMER/32),
        LIVE_TPS=0x1ff61fe/64, PCM_MASK=(1u<<4)|(1u<<5) };
 enum { KEYSTOP=1, KEYDOWNCH=2, KEYUPCH=4, KEYRETRY=8,
-       KEYMUTE=16, KEYLOUD=32, KEYSOFT=64, KEYMODE=128, KEYMARK=256, KEYCAPTION=512, KEYREC=1024, KEYDIAL=2048, KEYDELAY=4096, KEYAHEAD=8192, KEYDEFAULT=16384 };
-enum PlayerExit { PLAY_STOP, PLAY_CHANGE, PLAY_ERROR, PLAY_TIMING };
+       KEYMUTE=16, KEYLOUD=32, KEYSOFT=64, KEYMODE=128, KEYMARK=256, KEYCAPTION=512, KEYREC=1024, KEYDIAL=2048, KEYDELAY=4096, KEYAHEAD=8192, KEYDEFAULT=16384, KEYREC_PAD=32768 };
+enum PlayerExit { PLAY_STOP, PLAY_CHANGE, PLAY_ERROR, PLAY_TIMING, PLAY_RESCUE, PLAY_NO_LOCK };
 
 typedef struct {
     unsigned ch, seconds, fps10, gain, file, signal, recoveries;
@@ -44,6 +44,7 @@ enum { SE_BUTTON=1, SE_BACK=2, SE_OK=5, SE_TITLE=130, SE_YAN_END=132, SE_OFF=0 }
 enum PlayerExit play_channel(Report *r,unsigned *next,bool switched);
 bool stream_service(void);
 bool stream_video(uint32_t **picture, uint32_t *flags, bool sequential);
+enum Phase stream_reselect(unsigned channel);
 bool stream_align(bool switched,uint64_t *stamp);
 bool stream_flags(uint32_t *f);
 bool stream_pending(uint32_t *after,uint32_t *ref);

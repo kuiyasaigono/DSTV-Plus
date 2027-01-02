@@ -131,11 +131,19 @@ static void badge(unsigned ch);
 static void keep_caption(const uint32_t *p);
 static uint16_t littleTV[18][32];
 static unsigned sceneChanges;
+/* A frame pointer is borrowed only while replay owns the frame pool.
+ * Never consult live captions or current guide data for a recording. */
+static const uint32_t *clipFrame;
+static TVText clipText;
+static unsigned clipRev,clipChannel,visits,sceneBase,wordBase,genreBase,lineBase;
+static unsigned returnRoom;
+static bool clipPaused;
+static unsigned clipSeconds;
 static void yan_picture(const uint16_t *src){
  // Sample only the active image. Motion feedback is silent and rate limited.
  unsigned changes=0;
  for(int y=0;y<18;y++)for(int x=0;x<32;x++){
-  unsigned c=0x8000|src[(28+y*8)*256+4+x*8];
+  unsigned c=0x8000|src[(4+y*8)*256+4+x*8];
   if(!((x|y)&1)){
    int diff=(int)((littleTV[y][x]>>5)&31)-(int)((c>>5)&31);
    changes+=diff>7 || diff< -7;
@@ -145,7 +153,7 @@ static void yan_picture(const uint16_t *src){
  if(changes>62)sceneChanges++;
 }
 void stream_picture(const uint32_t *p) {
-    if(page==FRIEND_PAGE)yan_picture((const uint16_t*)p);
+    if(page==FRIEND_PAGE)yan_picture((const uint16_t*)p+24*256);
     keep_caption(p);
     if(page==NOTE_PAGE && noteFreeze)return;
     /* Use separate 128 KiB VRAM pages. A finished page becomes visible
@@ -317,7 +325,7 @@ static void dial(unsigned ch,const LiveView *v){
  fillbox(198,118,58,74,extended?YELLOW:INK);
  keycap(199,118,56,25,"予約");
  keycap(199,143,56,24,v?(rec_busy()?"停止":"●録画"):"検索");
- keycap(199,167,56,25,"再生");
+ keycap(199,167,56,25,v && rec_capturing()?"ＴＶやん":"再生");
  if(extended || rec_busy())fillbox(198,143,3,24,rec_busy()?RED:YELLOW);
  if(v && cc_position()==CC_LOWER && cc_rows()){
   fillbox(0,127,198,65,BLACK);
@@ -600,6 +608,10 @@ static unsigned press_panel(unsigned x,unsigned y){
  if(y<81)return KEYCAPTION;
  if(y<118){browseCh=0;peekNext=false;page=live?INFO_PAGE:GRID_PAGE;rows=offset=0;detailMode=false;guide_refresh();return 0;}
  if(y<167){if(live)return KEYREC;autosearch=true;return KEYSTOP;}
+ if(live && rec_capturing()){
+  page=FRIEND_PAGE;yan_enter();returnRoom=DIAL_PAGE;
+  return 0;
+ }
  askReplay=true;return KEYSTOP;
 }
 static unsigned touch_sound(unsigned old,unsigned x,unsigned y,unsigned result){
@@ -649,16 +661,23 @@ unsigned remote_touch(unsigned x,unsigned y){
  else if(page!=GAMES_PAGE)pulse_key(x,y);
  return r;
 }
-/* Replay frames are already oriented and contain no caption overlay. */
-void replay_picture(const uint32_t *p){
+static unsigned clipHeight,matchBase;
+void replay_picture(const uint32_t *p,bool subtitles){
  IrqState key=irqLock();
  if(flipPending)page_flip();
  irqUnlock(key);
  volatile uint32_t *to=(volatile uint32_t *)(top+(currentPage^1)*65536);
  for(unsigned i=0;i<24*128;i++){to[i]=0x80008000u;to[168*128+i]=0x80008000u;}
  for(unsigned i=0;i<144*128;i++)to[24*128+i]=p[i];
+ if(subtitles && clipHeight){
+  const uint32_t *strip=cc_pixels();
+  for(unsigned i=0;i<clipHeight*128;i++)to[(190-clipHeight)*128+i]=strip[i];
+ }
  flipPending=1;
 }
+/* Status and library pages, outside the live player. */
+#pragma GCC push_options
+#pragma GCC optimize ("Os")
 static void badge(unsigned ch){
  if(!chosen(ch))return;
  unsigned key=chosen(ch);
@@ -687,7 +706,7 @@ void render(const Report *r){
    unsigned total,now,next;
    guide_total(&total,&now,&next);
    snprintf(s,sizeof(s),"番組表 %u局   現在 %u   次 %u",total,now,next);mid(128,152,MINT,s);
-  }else mid(128,152,MINT,"DSTV+ 1.21  Ｌ 番組表の取得");
+  }else mid(128,152,MINT,"DSTV+ 1.24  Ｌ 番組表の取得");
   if(saveIssue)strcpy(s,"地域設定を保存できません");
   else if(cacheIssue)strcpy(s,"番組表を保存できません");
   else if(timer_next()>=0 || timer_status()!=T_OK)reservation_status(s,sizeof(s));
@@ -702,13 +721,13 @@ void render(const Report *r){
   unsigned t=(unsigned)(stream_ticks()/(LIVE_TPS/12));
   title_cell(22+(t%10>=7?1+t%4:0),59,81);
   title_cell(27+(t%10>=7?1+t%4:0),181,104);
-  const char *status=r->state==CHECK?"カードを確認しています":r->state==LOAD?"データを読み込んでいます":
+  const char *status=r->recovering?"受信を復旧しています":r->state==CHECK?"カードを確認しています":r->state==LOAD?"データを読み込んでいます":
     r->state==START?"受信機を準備しています":r->state==UPLOAD?"ＤＳテレビを準備しています":
     r->state==TUNE?"チャンネルを選んでいます":"映像と音声を受信しています";
   mid(128,23,WHITE,status);publish(top);
   show_step(r->stage,r->percent);
   dial(r->channel,NULL);fillbox(0,0,194,16,GREEN);
-  mid(96,2,WHITE,"受信準備中    Ｂ 中止");
+  mid(96,2,WHITE,r->recovering?"再選局中    Ｂ 中止":"受信準備中    Ｂ 中止");
   publish(bottom);return;
  }
  if(r->channel)badge(r->channel);
@@ -732,20 +751,95 @@ void render(const Report *r){
  }
  publish(bottom);
 }
+static uint64_t clipDraw;
+bool replay_room_frame(const uint32_t *p,const TVText *c,unsigned ch,bool reset){
+ if(!clipFrame){
+  visits=0;matchBase=yan_matched();sceneBase=sceneChanges;wordBase=yan_reactions(false);
+  genreBase=yan_reactions(true);lineBase=yan_native();
+ }
+ clipFrame=p;clipChannel=ch;
+ bool change=reset || c->count!=clipText.count || memcmp(c->rows,clipText.rows,3) ||
+             memcmp(c->text,clipText.text,c->count*2);
+ if(change){++clipRev;clipHeight=cc_replay_strip(c);}
+ memcpy(&clipText,c,8+2*c->count);
+ if(page==FRIEND_PAGE){
+  if(reset){words_reset();room.sayEnd=previewUntil=0;}
+  yan_picture((const uint16_t*)p);
+  if(reset)room.scene=sceneChanges;
+ }
+ return change;
+}
+void replay_room_end(Replay *r){
+ if(!clipFrame)return;
+ r->matched=yan_matched()-matchBase;
+ r->visits=visits;r->scene=sceneChanges-sceneBase;
+ r->captions=yan_reactions(false)-wordBase;r->genre=yan_reactions(true)-genreBase;
+ r->quotes=yan_native()-lineBase;
+ if(page==FRIEND_PAGE){room.held=-1;room.raised=false;ui_se(SE_YAN_END);}
+ page=DIAL_PAGE;clipFrame=NULL;clipText=(TVText){0};transition=pulse=0;
+}
+unsigned replay_buttons(unsigned k,unsigned held,unsigned x,unsigned y){
+ bool open=page==FRIEND_PAGE;
+ if(!(k&KEY_B) && ((k&KEY_R) || (!open && (k&KEY_TOUCH) && x>=133 && x<196 && y>=17 && y<42))){
+  ui_se(1);return RB_CC;
+ }
+ if(open){
+  if(k&(KEY_B|KEY_SELECT)){yan_back();return RB_DRAW;}
+  if(k&KEY_TOUCH){
+   if(x>=218 && y>=16 && y<72)yan_back();else yan_down(x,y);
+   return RB_DRAW;
+  }
+  if(held&KEY_TOUCH)yan_move(x,y);else yan_up();
+  if(room_tick() && !k)return RB_DRAW;
+  if(!k && stream_ticks()>=clipDraw){clipDraw=stream_ticks()+LIVE_TPS/24;return RB_DRAW;}
+ }else{
+  if(k&KEY_B)return RB_BACK;
+  if(clipFrame && ((k&KEY_SELECT) || ((k&KEY_TOUCH) && x>=198 && y>=113 && y<152))){
+   ++visits;page=FRIEND_PAGE;transition=pulse=0;
+   yan_enter();returnRoom=DIAL_PAGE;clipDraw=0;
+   yan_picture((const uint16_t*)clipFrame);room.scene=sceneChanges;
+   return RB_DRAW;
+  }
+ }
+ if(!k)return 0;
+ ui_se(1);
+ if(k&(KEY_A|KEY_START))return RB_PAUSE;
+ if(k&KEY_LEFT)return RB_REW;
+ if(k&KEY_RIGHT)return RB_FWD;
+ if(k&KEY_UP)return RB_LOUD;
+ if(k&KEY_DOWN)return RB_SOFT;
+ if(k&KEY_X)return RB_MUTE;
+ if(k&KEY_Y)return RB_TOP;
+ if(!open && (k&KEY_TOUCH)){
+  if(x>=198){
+   if(y>=154)return RB_BACK;
+   if(y>=25 && y<=64)return RB_TOP;
+   if(y>=72 && y<=112)return RB_NEXT;
+  }else if(y>=50 && y<=81)return RB_SEEK+(x<10?0:x>189?180:x-9);
+  else if(y>=94 && y<136)return x<68?RB_REW:x<131?RB_PAUSE:RB_FWD;
+  else if(y>=139)return x<68?RB_SOFT:x<131?RB_MUTE:RB_LOUD;
+ }
+ return 0;
+}
 static void play_time(char *s,unsigned n){
  unsigned sec=(unsigned)(((uint64_t)n*3200+23802)/47605);
  snprintf(s,16,"%02u:%02u",sec/60,sec%60);
 }
 void replay_screen(const Replay *r){
+ if(page==FRIEND_PAGE && clipFrame){
+  clipPaused=r->pause;clipSeconds=(unsigned)(((uint64_t)r->position*3200+23802)/47605);
+  friend_screen();publish(bottom);return;
+ }
  char a[16],b[16],s[48];
  skin_at(BG_GUIDE,0,0);back_key();
  if(design)fillbox(4,19,189,73,0xf79c);
- shortcut(25,"先頭");shortcut(72,"次へ");
+ shortcut(25,"先頭");shortcut(72,"次へ");shortcut(115,"ＴＶやん");
  keycap(5,94,62,40,"−10秒");keycap(68,94,62,40,r->pause?"再生":"一時停止");keycap(131,94,62,40,"＋10秒");
  keycap(5,139,62,45,"音量 −");keycap(68,139,62,45,r->mute?"音を出す":"消音");keycap(131,139,62,45,"音量 ＋");
  header(r->loading?"読み込み中":r->pause?"一時停止":"録画再生");
- snprintf(s,sizeof(s),"R%06u.AVI   %s",r->num,r->old?"1.9":"I420");
- mid(99,24,INK,s);
+ snprintf(s,sizeof(s),"R%06u.AVI",r->num);
+ mid(70,24,INK,s);
+ keycap(134,18,59,22,r->ccOn?"字幕 入":"字幕 切");
  play_time(a,r->position);play_time(b,r->n);
  snprintf(s,sizeof(s),"%s / %s    音量 %u",a,b,r->mute?0:r->gain);mid(99,41,INK,s);
  fillbox(9,59,181,11,GRAY);
@@ -792,6 +886,7 @@ static void list_screen(unsigned *items,unsigned n,unsigned choice,int error){
  }
  publish(bottom);
 }
+#pragma GCC pop_options
 #define EFFECT_MASK ((1u<<6)|(1u<<7)|(1u<<8)|(1u<<9))
 _Static_assert(!(EFFECT_MASK&PCM_MASK),"effect channels must not stop the receiver");
 void ui_se(unsigned type){
@@ -820,29 +915,10 @@ unsigned pcm_long(const uint32_t *l,const uint32_t *r,unsigned n,unsigned gain){
 void replay_rest(void){threadSleep(2500);}
 unsigned replay_input(void){
  scanKeys();
- unsigned k=keysDown();
- if(pmShouldReset() || timer_near() || (keysHeld()&KEY_LID) || (k&KEY_B))return RB_BACK;
- if(!k)return 0;
- ui_se(1);
- if(k&(KEY_A|KEY_START))return RB_PAUSE;
- if(k&KEY_LEFT)return RB_REW;
- if(k&KEY_RIGHT)return RB_FWD;
- if(k&KEY_UP)return RB_LOUD;
- if(k&KEY_DOWN)return RB_SOFT;
- if(k&KEY_X)return RB_MUTE;
- if(k&KEY_Y)return RB_TOP;
- if(k&KEY_TOUCH){
-  touchPosition t;touchRead(&t);
-  unsigned x=t.px,y=t.py;
-  if(x>=198){
-   if(y>=154)return RB_BACK;
-   if(y>=25 && y<=64)return RB_TOP;
-   if(y>=72 && y<=112)return RB_NEXT;
-  }else if(y>=50 && y<=81)return RB_SEEK+(x<10?0:x>189?180:x-9);
-  else if(y>=94 && y<136)return x<68?RB_REW:x<131?RB_PAUSE:RB_FWD;
-  else if(y>=139)return x<68?RB_SOFT:x<131?RB_MUTE:RB_LOUD;
- }
- return 0;
+ unsigned k=keysDown(),held=keysHeld();
+ if(pmShouldReset() || timer_near() || (held&KEY_LID))return RB_BACK;
+ touchPosition pos={0};if((k|held)&KEY_TOUCH)touchRead(&pos);
+ return replay_buttons(k,held,pos.px,pos.py);
 }
 static void library(void){
  unsigned *items,n=movies(&items),choice=0;
@@ -881,15 +957,14 @@ static void library(void){
  }
  free(items);ui_se(2);
 }
-/* Keep -O2 on the live renderer. Use compact code for the menu-only editors. */
+/* Keep -O2 on the live renderer. Use compact code for the editor, startup and standby loop. */
 #pragma GCC push_options
 #pragma GCC optimize ("Os")
 #include "reserve.inc"
-#pragma GCC pop_options
 #include "startup.inc"
 static int setup_help(enum PackStatus result,bool sd){
  consoleDemoInit();
- iprintf("\n  DSTV+ 1.21\n  ---------------------------\n\n");
+ iprintf("\n  DSTV+ 1.24\n  ---------------------------\n\n");
  if(!sd)iprintf("  Cannot mount the 3DS SD.\n  TWL mode and SD required.\n");
  else{
   static const char *const why[]={"OK","File not found","Cannot read file","Wrong version","File damaged","Incompatible card data"};
@@ -1010,3 +1085,4 @@ int main(void) {
  soundStop(PCM_MASK|EFFECT_MASK);soundSynchronize();
  return 0;
 }
+#pragma GCC pop_options

@@ -13,7 +13,8 @@ static unsigned broadcast_day;
 static struct {
  unsigned channel,state,kind,code,ack,size,remaining,got,valid,fail,negative,queries,peak;
  unsigned nit,eit,tot,emptyEit,pass,rearms,rearmAt,offAck,after,rejected,firstMs,eitReads;
- uint64_t started;
+ unsigned emptyRun,round,genreMs,retained,multi,genreReads,partials,liveResets;
+ uint64_t started,retryAfter;
  bool stalled,fast,unsafe,noReset;
  uint64_t due[3],deadline,next;
  uint32_t packet[LIMIT/4];
@@ -89,7 +90,7 @@ void guide_begin(unsigned ch){
  remember_channel(ch);
  uint64_t t=stream_ticks();
  g.started=t;
- g.due[0]=t+LIVE_TPS*2u;g.due[1]=t+LIVE_TPS;g.due[2]=t+LIVE_TPS*3u;
+ g.due[0]=t+LIVE_TPS*3u/4;g.due[1]=t+LIVE_TPS;g.due[2]=t+LIVE_TPS*3u/2;
 }
 static unsigned be(const uint8_t *p){return p[0]*256+p[1];}
 static unsigned bcd(unsigned a){return (a&15)>9 || (a>>4)>9?100:(a>>4)*10+(a&15);}
@@ -183,9 +184,30 @@ static bool event(Station *s,const uint8_t *p,unsigned len){
     e.valid=e.title[0]!=65535;
    }
   }
-  if(id==0x54 && n>=2){
-   e.genre=(q[0]>>4)<12?q[0]>>4:12;
-   e.subPlusOne=(q[0]&15)+1;
+  if(id==0x54 && n>=2 && !(n&1) && e.genre==12){
+   /* A descriptor can have several entries, including extension
+    * categories. Keep the first usable main/sub pair in wire order. */
+   for(unsigned j=0;j<n;j+=2)if((q[j]>>4)<12){
+    e.genre=q[j]>>4;e.subPlusOne=(q[j]&15)+1;
+    if(j)++g.multi;
+    break;
+   }
+  }
+ }
+ /* Merge only a repeated identity at exactly the same station and time,
+  * including a programme just promoted from the following slot. */
+ if(s->tsid==be(p+8)){
+  for(unsigned j=0;j<2;j++){
+   const Programme *old=s->programme+j;
+   if(!old->valid || old->id!=e.id || old->day!=e.day || old->start!=e.start)continue;
+   if(!e.valid && e.genre<12){
+    memcpy(e.title,old->title,sizeof(e.title));memcpy(e.detail,old->detail,sizeof(e.detail));
+    e.valid=true;
+   }
+   if(e.valid && e.genre==12 && old->genre<12){
+    e.genre=old->genre;e.subPlusOne=old->subPlusOne;++g.retained;
+   }
+   break;
   }
  }
  if(!e.valid)return false;
@@ -255,7 +277,7 @@ static unsigned title_len(const Programme *p){
  return n;
 }
 static void done(uint64_t t){
- bool valid=false;
+ bool valid=false,empty=false;
  if(g.kind==EIT)++g.eitReads;
  if(g.code==0x0534 && g.size<=LIMIT && g.ack==g.kind){
   valid=parse((const uint8_t*)g.packet,g.size);
@@ -278,9 +300,18 @@ static void done(uint64_t t){
   }else ++g.fail;
  }else if(g.code==0x0544){
   ++g.negative;
-  if(g.kind==EIT && g.ack==EIT && g.size==1 && *(const uint8_t*)g.packet==3)++g.emptyEit;
+  if(g.kind==EIT && g.ack==EIT && g.size==1 && *(const uint8_t*)g.packet==3){++g.emptyEit;empty=true;}
  }
  else ++g.fail;
+ if(g.kind==EIT){
+  g.emptyRun=empty?g.emptyRun+1:0;
+  const Programme *now=station(g.channel)->programme;
+  if(valid && now->valid && now->genre<12){
+   ++g.genreReads;
+   if(!g.genreMs)g.genreMs=(unsigned)((t-g.started)*1000/LIVE_TPS);
+   g.round=g.partials=0;
+  }else if(valid)++g.partials;
+ }
  if(g.queries<=6 || valid || (!valid && g.fail && g.fail<=3))
   log_event("EPG_REPLY ch=%u mask=%u code=%04X ack=%02X len=%u first=%02X parsed=%u",
    g.channel,g.kind,g.code,g.ack,g.size,g.size?*(uint8_t*)g.packet:0,valid);
@@ -293,7 +324,9 @@ static void done(uint64_t t){
  if(!g.fast && j && !valid && g.queries<12)g.due[j]=t+LIVE_TPS*2;
  if(!g.fast && !j){
   if(valid && guide_parts(g.channel)!=3)g.due[0]=t+LIVE_TPS*2u;
-  if(!valid && g.emptyEit<6 && !g.rejected)g.due[0]=t+LIVE_TPS*(g.eitReads&1?5:7)/4;
+  if(valid && g.partials)g.due[0]=t+LIVE_TPS*(g.partials<=4?2u:10u);
+  if(empty && g.emptyRun<12 && !g.rejected)
+   g.due[0]=t+LIVE_TPS*(g.eitReads&1?7u:11u)/10;
   if(!valid && g.rejected>=3)g.due[0]=t+LIVE_TPS*12u;
  }
  g.next=t+LIVE_TPS/8;g.state=0;
@@ -303,14 +336,17 @@ static void done(uint64_t t){
  * the same read indefinitely did not help on some stations. On a retry
  * sweep or after consecutive confirmed empty live replies, give the SI
  * filter one fresh start using the two masks supported by UNSJ01.
- * No retune, no audio/video reset, no new request while recording.
+ * No retune, no audio/video reset. A live recording needs queue headroom.
  * Hold ownership of the shared FIFO through both fixed-size replies. */
-static bool should_rearm(void){
- if(g.eit || g.fail || g.unsafe || !g.nit || g.noReset || g.rearms>=2)return false;
- if(g.fast && g.pass!=2)return false;
- if(guide_parts(g.channel))return false;
- if(g.fast)return g.pass==2 && !g.rearms && g.emptyEit>=2;
- return g.tot && g.emptyEit>=g.rearmAt+4 && g.emptyEit>=(g.rearms?14u:4u) && !rec_busy();
+static bool should_rearm(uint64_t t){
+ if(g.fail || g.unsafe || !g.nit || g.noReset)return false;
+ if(g.fast)return g.pass==2 && !g.eit && !g.rearms && !guide_parts(g.channel) && g.emptyEit>=2;
+ /* Require four consecutive confirmed empty replies, both other SI
+  * tables and a safe disk window. Never toggle on generic I/O errors. */
+ if(!g.tot || g.emptyRun<4 || t<g.retryAfter || g.round>=2 || g.rearms>=8)return false;
+ const Programme *now=station(g.channel)->programme;
+ if(now->valid && now->genre<12)return false;
+ return rec_filter_window();
 }
 static void rearm_step(uint64_t t){
  uint32_t n,head,ack;
@@ -339,8 +375,12 @@ static void poll(uint64_t t,bool permit){
  uint32_t n,v;
  if(!g.state){
   if(!enabled || g.stalled || !permit || t<g.next)return;
-  if(should_rearm()){
+  if(should_rearm(t)){
    if(!cc_count(&n) || n || !guide_filter(false)){suspend(9);return;}
+   if(!g.fast){
+    g.emptyRun=0;++g.round;g.retryAfter=t+LIVE_TPS*12u;
+    if(rec_capturing())++g.liveResets;
+   }
    g.rearmAt=g.emptyEit;++g.rearms;g.state=3;g.deadline=t+LIVE_TPS/4;g.next=t+LIVE_TPS/1000;
    return;
   }
@@ -386,6 +426,10 @@ void guide_service(bool permit){
 }
 void guide_end(void){
  if(!enabled && !g.queries)return;
+ const Programme *p=station(g.channel)->programme;
+ log_event("EPG_GENRE ch=%u pass=%u current=%u minor=%u next=%u first_ms=%u hits=%u kept=%u multi=%u rec_rearms=%u",
+  g.channel,g.pass,p->valid?p->genre:12,p->valid && p->subPlusOne?p->subPlusOne-1:16,
+  p[1].valid?p[1].genre:12,g.genreMs,g.genreReads,g.retained,g.multi,g.liveResets);
  log_event("EPG_QUALITY ch=%u pass=%u reads=%u empty03=%u rejected=%u rearmed=%u after=%u first_ms=%u parts=%u",
   g.channel,g.pass,g.eitReads,g.emptyEit,g.rejected,g.rearms,g.after,g.firstMs,guide_parts(g.channel));
  log_event("EPG_END ch=%u queries=%u ok=%u empty=%u failed=%u eit=%u nit=%u tot=%u key=%u state=%u suspended=%u max_us=%u",

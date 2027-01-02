@@ -1,9 +1,10 @@
-/* Use the same wall clock the viewer sees. Latch its difference from
- * the RTC on opening a free slot, so a retune never moves a deadline. */
+/* Existing bookings retain the chosen wall time until an explicit edit.
+ * The editor owns a draft. The scheduler sees it only after SD readback. */
+enum { TAB_H=22, CLOCK_Y=23, CLOCK_W=48, ROW_Y=48, ROW_STEP=27 };
 typedef struct { int64_t day; unsigned ch,from,to; uint32_t clock; } Editor;
 static const char *clock_name(uint32_t tag){return tag?"放送":"本体";}
 static void countdown(char *s,size_t n,int64_t left){
- if(left<=0)snprintf(s,n,"開始時刻です");
+ if(left<=0)snprintf(s,n,"開始時刻を確認");
  else if(left<120)snprintf(s,n,"あと%ld秒",(long)left);
  else if(left<3600)snprintf(s,n,"あと%ld分%02ld秒",(long)(left/60),(long)(left%60));
  else if(left<86400)snprintf(s,n,"あと%ld時間%02ld分",(long)(left/3600),(long)(left/60%60));
@@ -49,10 +50,15 @@ static void reservation_status(char *s,size_t n){
  else snprintf(s,n,"右の予約をタッチ");
 }
 static void timer_cell(int x,int y,int w,const char *value,bool on){
- int h=live?27:30;
+ int h=ROW_STEP-1;
  fillbox(x,y,w,h,on?GREEN:0xf7be);
  keycap(x+1,y+1,28,h-2,"−");keycap(x+w-29,y+1,28,h-2,"＋");
  mid(x+w/2,y+(h-11)/2,on?WHITE:INK,value);
+}
+static void clock_key(int x,const char *name,bool active){
+ fillbox(x+1,CLOCK_Y,CLOCK_W-2,23,active?MINT:GRAY);
+ fillbox(x+2,CLOCK_Y+1,CLOCK_W-4,21,active?GREEN:BLACK);
+ mid(x+CLOCK_W/2,CLOCK_Y+6,active?WHITE:GRAY,name);
 }
 static void show_reserve(const Editor *v,unsigned slot,unsigned fieldNo,const char *msg,time_t now){
  time_t wall=now+timer_offset(v->clock);
@@ -79,25 +85,27 @@ static void show_reserve(const Editor *v,unsigned slot,unsigned fieldNo,const ch
  }
  mid(128,132,YELLOW,msg?msg:left);
  mid(128,154,WHITE,"予約の２０秒前に自動選局");
- mid(128,173,MINT,"上下で項目  左右で変更  Ｙ 枠");
+ mid(128,173,MINT,"SELECT 時計  Ｙ 枠  左右で変更");
  publish(top);
  }
  fillbox(0,0,256,192,INK);
- if(live){
-  if(msg)mid(128,2,YELLOW,msg);
-  else{
-   snprintf(s,sizeof(s),"%s %02d:%02d:%02d",clock_name(v->clock),t.tm_hour,t.tm_min,t.tm_sec);
-   txt(6,2,WHITE,s);mid(178,2,MINT,left);
-  }
- }
  for(unsigned i=0;i<TIMER_COUNT;i++){
   int x=i*64;
-  fillbox(x+1,live?16:1,62,live?22:26,slot==i?GREEN:BLACK);
+  fillbox(x+1,0,62,TAB_H,slot==i?GREEN:BLACK);
   Booking saved=timer_item(i);
-  snprintf(s,sizeof(s),"%u %s",i+1,saved.ch?clock_name(saved.clock):"空き");
-  mid(x+32,live?21:8,WHITE,s);
+  const char *state=!saved.ch?"空き":slot==i && saved.clock!=v->clock?"変更":clock_name(saved.clock);
+  snprintf(s,sizeof(s),"%u %s",i+1,state);
+  mid(x+32,5,WHITE,s);
  }
- int start=live?40:30,step=live?29:32,label=start+(live?8:9);
+ clock_key(0,v->clock?"●放送":"放送",v->clock!=0);
+ clock_key(CLOCK_W,v->clock?"本体":"●本体",!v->clock);
+ if(msg)mid(176,CLOCK_Y+6,YELLOW,msg);
+ else{
+  snprintf(s,sizeof(s),"%02d:%02d:%02d",t.tm_hour,t.tm_min,t.tm_sec);
+  txt(101,CLOCK_Y+6,WHITE,s);
+  mid(203,CLOCK_Y+6,draft(v).start>now?MINT:YELLOW,left);
+ }
+ int start=ROW_Y,step=ROW_STEP,label=start+7;
  txt(6,label,WHITE,"選局");txt(6,label+step,WHITE,"日付");
  txt(6,label+step*2,WHITE,"開始");txt(6,label+step*3,v->to<v->from?YELLOW:WHITE,v->to<v->from?"翌日":"終了");
  snprintf(s,sizeof(s),"%02uch  リモコン %02u",v->ch,chosen(v->ch));
@@ -167,12 +175,26 @@ static void reserve_finish(bool saved){
 }
 static void edited(int e,time_t now){
  if(e){
-  editPane.msg=e==T_OVERLAP?"ほかの予約と重なります":e==T_WRITE?"ＳＤに保存できません":"未来の時刻を指定してください";
+  editPane.msg=e==T_OVERLAP?"ほかの予約と重なります":e==T_WRITE?"ＳＤに保存できません":"開始を未来にしてください";
  }else if(editPane.clearing){
   editPane.value=open_slot(editPane.slot,now);
   editPane.msg="予約を取り消しました";
  }else reserve_finish(true);
  ++revision;
+}
+/* Keep the typed date, channel and clock digits. Only reinterpret the
+ * deadline. Never silently turn an unavailable TV selection into RTC. */
+static void select_clock(bool tv,time_t now){
+ Editor *v=&editPane.value;
+ editPane.confirm=false;
+ if(tv==(v->clock!=0))return;
+ uint32_t tag=tv?timer_clock(now,guide_wall()):0;
+ bool ok=!tv || tag;
+ if(!ok)editPane.msg="放送時刻を取得できません";
+ else v->clock=tag;
+ if(live)log_event("TIMER_CLOCK id=%u request=%s ok=%u clock=%s offset_s=%ld wait_s=%ld",
+   editPane.slot+1,tv?"TV":"RTC",ok,v->clock?"TV":"RTC",(long)timer_offset(v->clock),
+   (long)(draft(v).start-now));
 }
 void reserve_controls(unsigned k,unsigned held,unsigned x,unsigned y){
  if(!editPane.opened)return;
@@ -190,13 +212,14 @@ void reserve_controls(unsigned k,unsigned held,unsigned x,unsigned y){
  if(!k)return;
  time_t now=time(NULL);
  unsigned tab=editPane.slot,f=editPane.fieldNo;
- int delta=0;
+ int delta=0,clockChoice=(k&KEY_SELECT)?!editPane.value.clock:-1;
  if(k&KEY_TOUCH){
-  unsigned start=live?40:30;
-  if(y<start && (!live || y>=16))tab=x/64;
+  if(x>=256 || y>=192)return;
+  if(y<TAB_H)tab=x/64;
+  else if(y>=CLOCK_Y && y<CLOCK_Y+23 && x<2*CLOCK_W)clockChoice=x<CLOCK_W;
   else if(y>=158)k|=x<83?KEY_B:x<166?KEY_X:KEY_A;
-  else if(y>=start){
-   unsigned row=(y-start)/(live?29:32);
+  else if(y>=ROW_Y){
+   unsigned row=(y-ROW_Y)/ROW_STEP;
    if(row<4){
     f=row<=1?row:2+(row-2)*2+(x>=146);
     unsigned left=f<2 || !(f%2)?36:147,width=f<2?219:108;
@@ -211,6 +234,7 @@ void reserve_controls(unsigned k,unsigned held,unsigned x,unsigned y){
  if(tab!=editPane.slot){
   editPane.slot=tab;*v=open_slot(tab,now);editPane.fieldNo=0;editPane.confirm=false;return;
  }
+ if(clockChoice>=0){select_clock(clockChoice!=0,now);return;}
  if(k&KEY_X){
   if(!timer_item(tab).ch){editPane.msg="この枠に予約はありません";return;}
   if(!editPane.confirm){editPane.confirm=true;editPane.msg="もう一度Ｘで予約を取消";return;}

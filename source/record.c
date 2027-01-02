@@ -4,6 +4,8 @@
 #include "player.h"
 #include "record.h"
 #include "schedule.h"
+#include "ui.h"
+extern const uint16_t _binary_caption_bin_start[];
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <fcntl.h>
@@ -13,12 +15,13 @@
 #include <unistd.h>
 #include <stdlib.h>
 #include <stdatomic.h>
+#include <time.h>
 #include <calico/system/thread.h>
 #define RECDIR "sd:/DSTVREC"
 
 enum {
     W=256, H=144, Y0=(192-H)/2, RGB=W*H*2, PAIRS=RGB/4,
-    I420=W*H*3/2, BATCH=131072, WINDOW=2*BATCH, TABLE=384,
+    I420=W*H*3/2, BATCH=131072, WINDOW=2*BATCH, TABLE=512,
     SAMPLES=2*PCM_SAMPLES, RATE=(LIVE_TPS+PCM_TIMER/64)/(PCM_TIMER/32),
     AUDIO=4*SAMPLES, HDR=512, PAD=512-16, SMALL=AUDIO+512,
     BIG=SMALL+I420, TARGET=16384, MAX_PACKETS=18000, HEADROOM=8*1024*1024
@@ -28,6 +31,7 @@ _Static_assert((uint64_t)(BIG+32)*MAX_PACKETS+HDR+8<0x7fffffff,"seek range");
 typedef struct {
     uint32_t rgb[PAIRS], l[2*PCM_WORDS], r[2*PCM_WORDS];
     unsigned video;
+    TVText cue;
 } Packet;
 _Static_assert(BIG<BATCH && (BATCH&(BATCH-1))==0 && WINDOW>=2*BATCH,"staging bounds");
 static Packet *ring;
@@ -57,11 +61,17 @@ static void probe_space(void) {
 static struct {
     atomic_uint put, get, stop, done, number, problem;
     unsigned channel, delay, remote, blocks, peak, thinned, missed, lastFile;
-    unsigned end, reportAt;
+    unsigned end, reportAt,withGenre,withCaption;
     uint64_t startUs,stopUs;
     bool started, active, picture, primed;
-    const char *reason;
+    /* Immutable recording origin. Do not infer it from who stopped the
+     * recording or from the scheduler state after the writer drains. */
+    const char *reason,*trigger,*clock;
+    unsigned timerId;
+    unsigned long startRtc,stopRtc;
+    int offset;
 } q;
+static const char *record_mode(void){return q.timerId?"AUTO":"MANUAL";}
 static struct {
     int fd, err;
     unsigned n, size, files, first, saved, full, maxUs, paused, budget, last;
@@ -69,7 +79,12 @@ static struct {
     unsigned pending,offset,copied,bursts,calls,maxIo,openUs,spaceUs,colourUs,maxColour,firstUs;
     bool cached;
     unsigned char key[(MAX_PACKETS+7)/8];
-    char path[48];
+    char path[48],textPath[48];
+    unsigned filesTxt,rowsTxt,errorsTxt,missingTxt,usedTxt,clipRows;
+    int txtFd;
+    bool failedTxt;
+    TVText lastText;
+    char txt[16384];
 } disk;
 static Thread worker;
 static uint8_t stack[16384] __attribute__((aligned(8)));
@@ -219,6 +234,72 @@ static void seal_tail(void) {
     }
     disk.pending=disk.offset=0;
 }
+/* The writer owns the sidecar. Flush only when its buffer fills or
+ * after the AVI closes. A text error must not invalidate the movie. */
+static void text_fail(void){
+    if(!disk.failedTxt)++disk.errorsTxt;
+    disk.failedTxt=true;
+}
+static void text_flush(void){
+    if(disk.failedTxt || !disk.usedTxt)return;
+    if(disk.txtFd<0){
+        disk.txtFd=open(disk.textPath,O_CREAT|O_EXCL|O_WRONLY,0666);
+        if(disk.txtFd<0){text_fail();return;}
+    }
+    for(unsigned n=0;n<disk.usedTxt;){
+        ssize_t k=write(disk.txtFd,disk.txt+n,disk.usedTxt-n);
+        if(k<=0){text_fail();return;}
+        n+=(unsigned)k;
+    }
+    disk.usedTxt=0;
+}
+static void text_start(unsigned num){
+    disk.clipRows=0;disk.txtFd=-1;disk.failedTxt=false;
+    disk.lastText.count=0;
+    disk.usedTxt=snprintf(disk.txt,sizeof disk.txt,"\xef\xbb\xbf" "DSTV+ 1.24   R%06u.AVI   %02uch\r\n\r\n",num,q.channel);
+}
+static void text_close(bool saved){
+    if(saved){
+        if(!disk.clipRows){
+            static const char empty[]="この録画では字幕を受信できませんでした。\r\n";
+            memcpy(disk.txt+disk.usedTxt,empty,sizeof empty-1);disk.usedTxt+=sizeof empty-1;
+        }
+        text_flush();
+    }
+    if(disk.txtFd>=0 && close(disk.txtFd))text_fail();
+    disk.txtFd=-1;
+    if(saved && !disk.failedTxt){++disk.filesTxt;disk.rowsTxt+=disk.clipRows;}
+}
+static void text_add(const TVText *c,unsigned packet){
+    if(disk.failedTxt)return;
+    if(!c->count){disk.lastText.count=0;return;}
+    if(disk.lastText.count==c->count && !memcmp(disk.lastText.rows,c->rows,3) &&
+        !memcmp(disk.lastText.text,c->text,2*c->count))return;
+    memcpy(&disk.lastText,c,8+2*c->count);
+    /* 90 BMP characters, 3 row endings, timestamp and separator. */
+    if(sizeof disk.txt-disk.usedTxt<320)text_flush();
+    if(disk.failedTxt)return;
+    unsigned ms=(unsigned)(((uint64_t)packet*SAMPLES*1000+RATE/2)/RATE);
+    char *p=disk.txt+disk.usedTxt;
+    p+=snprintf(p,32,"[%02u:%02u:%02u.%03u]\r\n",ms/3600000,ms/60000%60,ms/1000%60,ms%1000);
+    for(unsigned j=0,k=0;j<3;j++){
+        if(!c->rows[j])continue;
+        for(unsigned i=0;i<c->rows[j];i++){
+            unsigned g=c->text[k++];
+            unsigned u=g<96+94*94?_binary_caption_bin_start[JP_UNICODE-JP_INDEX+g]:0x25a1;
+            if(u==0x25a1)++disk.missingTxt;
+            if(u<128)*p++=u;
+            else{
+                if(u>=2048){*p++=0xe0|(u>>12);*p++=0x80|((u>>6)&63);}
+                else *p++=0xc0|(u>>6);
+                *p++=0x80|(u&63);
+            }
+        }
+        *p++='\r';*p++='\n';
+    }
+    *p++='\r';*p++='\n';
+    disk.usedTxt=(unsigned)(p-disk.txt);++disk.clipRows;
+}
 static bool close_file(void) {
     if(disk.fd<0)return !disk.err;
     seal_tail();
@@ -243,12 +324,13 @@ static bool close_file(void) {
     disk.fd=-1;
     if(ok) {
         struct stat st;
-        if(stat(disk.path,&st) || st.st_size!=(off_t)expected) return failure(EIO);
+        if(stat(disk.path,&st) || st.st_size!=(off_t)expected){text_close(false);return failure(EIO);}
         disk.total+=expected;
         disk.saved+=disk.n;
         disk.last=get(&q.number);
         ++disk.files;
     }
+    text_close(ok);
     return ok && !disk.err;
 }
 static bool open_file(void) {
@@ -278,12 +360,16 @@ static bool open_file(void) {
         struct stat st;
         if(!stat(disk.path,&st))continue;
         if(errno!=ENOENT)return failure(errno);
+        snprintf(disk.textPath,sizeof(disk.textPath),RECDIR "/R%06u.txt",idn);
+        if(!stat(disk.textPath,&st))continue;
+        if(errno!=ENOENT)return failure(errno);
         disk.fd=open(disk.path,O_CREAT|O_EXCL|O_WRONLY,0666);
         if(disk.fd<0) {
             if(errno==EEXIST)continue;
             return failure(errno);
         }
         disk.n=disk.size=disk.pending=disk.offset=0;
+        text_start(idn);
         if(!disk.files)disk.first=idn;
         memset(disk.key,0,sizeof(disk.key));
         if(!header(false))return false;
@@ -292,13 +378,12 @@ static bool open_file(void) {
     }
     return failure(EEXIST);
 }
-/* Split RGB555 after the low three green bits. Together the tables take
- * 1536 bytes, small enough to stay hot between source and destination rows.
- * Each entry contributes 12 bits of Y (4 fractional), then 10 bits each
- * for U and V. Per-lane biases keep both contributions nonnegative.
- * The largest complete chroma sum is 4*240+2, below the 10-bit carry. */
+/* Put Y above the chroma lanes. The group sum can then discard Y by
+ * unsigned wrap instead of masking it on every pixel. Each U/V sum
+ * including rounding stays below 1024. Top byte is the original Y.
+ * Mirror the high half so the receiver's opacity bit needs no mask. */
 static unsigned lut(unsigned y,int u,int v) {
-    return y | ((unsigned)u<<12) | ((unsigned)v<<22);
+    return (y<<20) | (unsigned)u | ((unsigned)v<<10);
 }
 static void make_colours(void) {
     for(unsigned i=0;i<256;i++) {
@@ -307,11 +392,11 @@ static void make_colours(void) {
     }
     for(unsigned i=0;i<128;i++) {
         int g=(i&3)*66,b=(i>>2)*255/31;
-        colours[256+i]=lut(16*16+8+((129*g+25*b)/16),64+((-74*g+112*b+128)>>8),96+((-94*g-18*b+128)>>8));
+        colours[384+i]=colours[256+i]=lut(16*16+8+((129*g+25*b)/16),64+((-74*g+112*b+128)>>8),96+((-94*g-18*b+128)>>8));
     }
 }
 static inline unsigned lookup(const uint32_t *low,const uint32_t *high,unsigned pixel) {
-    return low[pixel&255]+high[(pixel>>8)&127];
+    return low[pixel&255]+high[(pixel>>8)&255];
 }
 static void convert420(unsigned char *restrict p,const uint32_t *restrict src) {
     unsigned char *u=p+W*H,*v=u+W*H/4;
@@ -323,11 +408,11 @@ static void convert420(unsigned char *restrict p,const uint32_t *restrict src) {
             uint32_t a=src[x],b=src[W/2+x];
             unsigned l=lookup(low,high,a),r=lookup(low,high,a>>16);
             unsigned m=lookup(low,high,b),n=lookup(low,high,b>>16);
-            row0[x]=(uint16_t)(((l>>4)&255)|((r&0xff0)<<4));
-            row1[x]=(uint16_t)(((m>>4)&255)|((n&0xff0)<<4));
-            unsigned chroma=(l&~4095u)+(r&~4095u)+(m&~4095u)+(n&~4095u)+(2u<<12)+(2u<<22);
-            *u++=(unsigned char)(chroma>>14);
-            *v++=(unsigned char)(chroma>>24);
+            row0[x]=(uint16_t)((l>>24)|((r>>24)<<8));
+            row1[x]=(uint16_t)((m>>24)|((n>>24)<<8));
+            unsigned chroma=l+r+m+n+2u+(2u<<10);
+            *u++=(unsigned char)(chroma>>2);
+            *v++=(unsigned char)(chroma>>12);
         }
         src+=W;
     }
@@ -363,8 +448,13 @@ static bool append(const Packet *src) {
         stereo[2*i+1]=(a>>16)|(b&0xffff0000u);
     }
     p+=8+AUDIO;
+    /* The existing padding carries a seek-independent TV snapshot,
+     * including held frames. No new AVI bytes, streams or extra reads. */
+    _Static_assert(sizeof(TVText)+4<=PAD-8,"AVI padding");
     chunk(p,"JUNK",PAD-8);memset(p+8,0,PAD-8);
+    id(p+8,"TV23");memcpy(p+12,&src->cue,8+src->cue.count*2);
     if(!stage(SMALL+bytes))return false;
+    text_add(&src->cue,disk.n);
     disk.size+=SMALL+bytes;
     disk.budget-=cost;
     ++disk.n;
@@ -436,6 +526,22 @@ void rec_init(void) {
 }
 void rec_channel(unsigned ch) {channel=ch;lastKey=0;scanned=false;preparedBytes=warmCost=warmError=0;}
 bool rec_busy(void) {return q.started;}
+bool rec_capturing(void) {return q.active;}
+/* Don't borrow the SI port on behalf of an overloaded or closing writer.
+ * Only use published queue indices from the receiver thread. */
+bool rec_filter_window(void) {
+    if(warming || timer_pending())return false;
+    if(!q.started)return true;
+    return q.active && !get(&q.problem) && get(&q.put)-get(&q.get)<capacity/4;
+}
+/* Keep complete, published packets, the open files and the original
+ * manual/timer ownership. Never splice half an audio packet to new PCM. */
+void rec_discontinuity(void){
+    if(!q.active)return;
+    log_event("REC_GAP ch=%u at_packet=%u partial_pcm=%u mode=%s timer_id=%u",
+              q.channel,get(&q.put),q.blocks,record_mode(),q.timerId);
+    q.blocks=0;q.picture=q.primed=false;
+}
 static void check_prepare(bool wait) {
     if(!warming || (!wait && !get(&warmed)))return;
     join_thread();
@@ -453,6 +559,7 @@ static void stop_input(unsigned end,const char *reason) {
     if(!q.active)return;
     q.active=false;
     q.end=end;q.reason=reason;q.stopUs=now_us();
+    q.stopRtc=(unsigned long)time(NULL);
     put(&q.stop,1);
     ++revision;
 }
@@ -480,13 +587,18 @@ static void reap(void) {
               (unsigned long)(span?disk.total*1000000ULL/span/1024:0),
               disk.saved?(unsigned)((uint64_t)disk.full*1000/disk.saved):0,
               (unsigned long)(disk.elapsed/1000),(unsigned long)(disk.colourUs/1000));
+    log_event("REC_META ch=%u first=%06u last=%06u packets=%u genre=%u captions=%u",
+              q.channel,disk.first,disk.last,get(&q.put),q.withGenre,q.withCaption);
+    log_event("REC_TXT first=%06u last=%06u txt_files=%u cues=%u placeholders=%u errors=%u encoding=UTF-8",
+              disk.first,disk.last,disk.filesTxt,disk.rowsTxt,disk.missingTxt,disk.errorsTxt);
     log_event("REC_END ch=%u result=%s reason=%s first=%06u last=%06u files=%u packets=%u "
               "saved=%u seconds=%u images=%u thin=%u hold=%u spare_pcm=%u peak_q=%u "
-              "write_max_us=%u over100ms=%u bytes_hi=%lu bytes_lo=%lu errno=%u",
+              "write_max_us=%u over100ms=%u bytes_hi=%lu bytes_lo=%lu errno=%u "
+              "mode=%s trigger=%s timer_id=%u clock=%s offset_s=%d start_rtc=%lu stop_rtc=%lu",
               q.channel,status,q.reason?q.reason:"DISK",disk.first,disk.last,disk.files,get(&q.put),
               disk.saved,seconds(disk.saved),disk.full,q.thinned,q.missed,q.blocks,q.peak,
               disk.maxUs,disk.paused,(unsigned long)(disk.total>>32),(unsigned long)(uint32_t)disk.total,
-              (unsigned)disk.err);
+              (unsigned)disk.err,record_mode(),q.trigger,q.timerId,q.clock,q.offset,q.startRtc,q.stopRtc);
 }
 void rec_poll(void) {
     /* A free-cluster scan took seconds on the test SD. Warm it once in
@@ -518,37 +630,49 @@ void rec_poll(void) {
     if(no!=q.lastFile) {
         ++revision;
         q.lastFile=no;
-        log_event("REC_FILE ch=%u file=R%06u.AVI packet=%u",channel,no,get(&q.get));
+        log_event("REC_FILE ch=%u file=R%06u.AVI packet=%u mode=%s trigger=%s timer_id=%u clock=%s",
+                  channel,no,get(&q.get),record_mode(),q.trigger,q.timerId,q.clock);
     }
 }
-void rec_toggle(void) {
-    uint64_t t=stream_ticks();
-    if(timer_pending())return;
-    if((lastKey && t-lastKey<LIVE_TPS/3) || (q.started && !q.active))return;
-    lastKey=t;
-    if(q.active) { stop_input(REC_SAVED,"START");return; }
+static void start_recording(unsigned timerId,const char *trigger) {
+    Booking plan=timerId?timer_item(timerId-1):(Booking){0};
+    const char *clock=timerId?(plan.clock?"TV":"RTC"):"NONE";
     if(!ring) {
-        notice=(RecView){REC_RAM,0,0};expiry=t+LIVE_TPS*9;
+        notice=(RecView){REC_RAM,0,0};expiry=lastKey+LIVE_TPS*9;
         ++revision;
-        log_event("REC_END ch=%u result=RAM",channel);
+        log_event("REC_END ch=%u result=RAM mode=%s trigger=%s timer_id=%u clock=%s",
+                  channel,timerId?"AUTO":"MANUAL",trigger,timerId,clock);
         return;
     }
     memset(&q,0,sizeof(q));
     atomic_init(&q.put,0);atomic_init(&q.get,0);atomic_init(&q.problem,0);
     atomic_init(&q.number,0);atomic_init(&q.stop,0);atomic_init(&q.done,0);
     memset(&disk,0,sizeof(disk));disk.fd=-1;
+    q.timerId=timerId;q.trigger=trigger;q.clock=clock;q.offset=timer_offset(plan.clock);
+    q.startRtc=(unsigned long)time(NULL);
     q.channel=channel;q.delay=avsync_ms();q.remote=station(channel)->remote;
     q.reportAt=450;q.startUs=now_us();
     q.active=q.started=true;
     notice=(RecView){0};
     ++revision;
-    log_event("REC_BEGIN ch=%u dir=" RECDIR " width=%u height=%u pcm_hz=%u samples=%u queue=%u split=%u delay_ms=%u format=I420",
-              channel,W,H,RATE,SAMPLES,capacity,TARGET,avsync_ms());
+    log_event("REC_BEGIN ch=%u dir=" RECDIR " width=%u height=%u pcm_hz=%u samples=%u queue=%u split=%u delay_ms=%u format=I420 "
+              "mode=%s trigger=%s timer_id=%u clock=%s offset_s=%d start_rtc=%lu",
+              channel,W,H,RATE,SAMPLES,capacity,TARGET,avsync_ms(),record_mode(),q.trigger,q.timerId,q.clock,q.offset,q.startRtc);
     if(!warming)begin_thread(false);
 }
-bool rec_timer_start(void) {
-    if(q.started)return false;
-    lastKey=0;rec_toggle();
+void rec_toggle(bool startButton) {
+    uint64_t t=stream_ticks();
+    if(timer_pending())return;
+    if((lastKey && t-lastKey<LIVE_TPS/3) || (q.started && !q.active))return;
+    lastKey=t;
+    const char *key=startButton?"START":"TOUCH";
+    if(q.active)stop_input(REC_SAVED,key);
+    else start_recording(0,key);
+}
+bool rec_timer_start(unsigned timerId) {
+    if(q.started || timer_pending() || !timerId || timerId>TIMER_COUNT)return false;
+    lastKey=stream_ticks();
+    start_recording(timerId,"TIMER");
     return q.active;
 }
 bool rec_timer_stop(void) {
@@ -582,6 +706,9 @@ void rec_audio(const uint32_t *l,const uint32_t *r) {
     if(++q.blocks<2)return;
     /* A zero-size video chunk holds the previous picture for exactly
      * one slot. Never remove samples or stretch the recording clock. */
+    cc_snapshot(&slot->cue);
+    if(slot->cue.genre<12)++q.withGenre;
+    if(slot->cue.count)++q.withCaption;
     slot->video=q.picture;
     if(!q.picture)++q.missed;
     q.picture=false;q.blocks=0;

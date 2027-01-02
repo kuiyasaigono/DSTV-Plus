@@ -41,7 +41,9 @@ typedef struct {
     unsigned marks, catchups, flagRun, maxFlag, zeros, maxZero;
     unsigned same, maxSame, maxA, maxV, aAt, vAt, delayedA, delayedV;
     unsigned localA, localV, noPic, maxNoPic;
-    uint64_t look, handoff;
+    uint64_t look, handoff,lastSound,lastChange;
+    unsigned retriesRx;
+    bool rxConfirmed,limitLogged;
     unsigned channel, probes, early, reserve, probeAt, clear, restored, released;
     unsigned one, empty, activeBoth, firstUs, maxAdvance;
     uint32_t first, pattern;
@@ -282,6 +284,7 @@ static bool read_pcm(uint64_t now) {
         if(!s.active)s.firstAud=msec(stream_ticks()-s.start);
         if(s.active && sig==s.prevAudio)++s.repeats;
         ++s.active;
+        s.lastSound=s.lastTick;
         s.zeros=0;
         s.prevAudio=sig;
     }
@@ -363,7 +366,7 @@ bool stream_service(void) {
             s.markPending=false;
         }
         if(!s.action)s.action=down&(KEYDOWNCH|KEYUPCH|KEYRETRY|KEYDIAL);
-        if(!s.action && (down&KEYREC))rec_toggle();
+        if(!s.action && (down&KEYREC))rec_toggle((k&KEYREC_PAD)!=0);
         if(down&KEYCAPTION)cc_change();
         if(down&KEYMODE) {
             sequential=!sequential;
@@ -405,6 +408,7 @@ static void picture_stats(const uint32_t *p) {
     s.lastLit=lit>=12 && edges>=8;
     if(s.lastLit) {
         if(!s.detail)s.firstVid=msec(stream_ticks()-s.start);
+        if(!s.detail || h!=s.prevVideo)s.lastChange=s.lastTick;
         if(s.detail && h!=s.prevVideo)++s.changes;
         if(s.detail && h==s.prevVideo) {
             if(++s.same>s.maxSame)s.maxSame=s.same;
@@ -434,6 +438,36 @@ static void report_stats(const Report *r,unsigned elapsed,unsigned fps10) {
               s.one,s.activeBoth,s.flagRun,s.early,s.restored,s.jumps,s.blends,
               cc_position(),cc_pages(),cc_errors());
     s.localA=s.localV=0;
+}
+
+/* Poll alongside the existing status read, never in the PCM critical
+ * section. Raw samples are upstream of volume/mute. Treat a moving PTS
+ * as progress even on black, still or silent programme material. */
+static bool need_reselect(uint64_t t){
+    uint64_t pts=cc_last_clock();
+    uint64_t quiet=t>=s.lastSound?t-s.lastSound:0;
+    uint64_t still=t>=s.lastChange?t-s.lastChange:0;
+    if(s.retriesRx && quiet<2u*LIVE_TPS && still<2u*LIVE_TPS && s.active && s.changes){
+        if(!s.rxConfirmed){
+            s.rxConfirmed=true;
+            log_event("RX_RESUMED ch=%u attempt=%u ms=%u changed=%u audio=%u",
+                      s.channel,s.retriesRx,msec(t-s.start),s.changes,s.active);
+        }
+        if(t-s.start>=30u*LIVE_TPS){s.retriesRx=0;s.limitLogged=false;}
+    }
+    unsigned seconds=s.retriesRx?12:8;
+    if(!s.active || !s.detail || (!pts && s.signals==10))seconds=16;
+    uint64_t wait=seconds*LIVE_TPS;
+    if(quiet<wait || still<wait || (pts && (t<pts || t-pts<wait)))return false;
+    if(s.retriesRx>=2){
+        if(!s.limitLogged)log_event("RX_LIMIT ch=%u attempts=%u",s.channel,s.retriesRx);
+        s.limitLogged=true;return false;
+    }
+    if(s.action || s.look || !cc_idle() || guide_fault() || timer_pending())return false;
+    log_event("RX_STALL ch=%u attempt=%u ms=%u quiet_ms=%u still_ms=%u pts_ms=%u state32=%u rec=%u timer=%u",
+              s.channel,s.retriesRx+1,msec(t-s.start),msec(quiet),msec(still),
+              pts?msec(t-pts):0,s.signals,rec_capturing(),timer_active());
+    return true;
 }
 
 static enum PlayerExit playback_loop(Report *r,unsigned *next) {
@@ -498,6 +532,7 @@ static enum PlayerExit playback_loop(Report *r,unsigned *next) {
             if(!stream_reception(&s.signals)){s.error="STATUS";break;}
             refresh=t+2u*LIVE_TPS;
             if(!stream_service())break;
+            if(need_reselect(t))return PLAY_RESCUE;
         }
         /* Subtitle I/O has its own bounded work slice. No card
          * commands between video sectors or within a stereo pair. */
@@ -576,6 +611,8 @@ static enum PlayerExit playback_loop(Report *r,unsigned *next) {
 }
 
 enum PlayerExit play_channel(Report *r,unsigned *next,bool switched) {
+    unsigned attempt=0;
+restart_channel:
     r->stage="PLAY";
     r->rounds=r->audios=r->videos=0;
     r->previewCh=0;
@@ -584,20 +621,28 @@ enum PlayerExit play_channel(Report *r,unsigned *next,bool switched) {
     remote_begin(r->channel);
     cc_begin(r->channel);
     avsync_begin(r->channel);
-    rec_channel(r->channel);
+    s.retriesRx=attempt;
+    if(!attempt)rec_channel(r->channel);
     pcm_boot();
     silence_ring();
     if(!stream_align(switched,&s.handoff)) {
         r->stage="AUDIO LOCK";
+        if(attempt){
+            log_event("RX_FAILED ch=%u attempt=%u reason=ALIGN",r->channel,attempt);
+            rec_finish("RX_ERROR");timer_result(r->channel);avsync_end();
+        }
         return PLAY_ERROR;
     }
     log_event("PLAY_BEGIN ch=%u stereo=PCM16 timer=%u samples=%u blocks=%u prefill=%u ticks=%u "
               "storage=RAM std_target=15 seq_target=10 gain=%u mute=%u mode=%s",r->channel,PCM_TIMER,PCM_SAMPLES,PCM_SLOTS,
               PCM_PREFILL,AUDIO_PERIOD,volume,(unsigned)mute,sequential?"SEQ":"STD");
-    if(!log_ok())return PLAY_ERROR;
+    if(!log_ok()){
+        if(attempt){rec_finish("RX_ERROR");timer_result(r->channel);avsync_end();}
+        return PLAY_ERROR;
+    }
     s.held=stream_buttons();
     s.signals=10;
-    s.lastTick=s.start=s.due=stream_ticks();
+    s.lastSound=s.lastChange=s.lastTick=s.start=s.due=stream_ticks();
     activity(remote_activity(),s.start);
     enum PlayerExit reason=playback_loop(r,next);
     if(s.running)pcm_stop();
@@ -606,9 +651,36 @@ enum PlayerExit play_channel(Report *r,unsigned *next,bool switched) {
     activity(0,s.start+elapsed);
     /* Settle the control port before an SD backlog can consume the
      * remaining reply timeout. Do not retune over an outstanding reply. */
-    cc_finish(reason==PLAY_CHANGE);
+    cc_finish(reason==PLAY_CHANGE || reason==PLAY_RESCUE);
+    if(reason==PLAY_RESCUE){
+        report_stats(r,msec(elapsed),elapsed?(unsigned)((uint64_t)s.frames*10*LIVE_TPS/elapsed):0);
+        rec_discontinuity();
+        /* Pause production, keep the single disk writer open and retain
+         * the original timer deadline. The next capture needs fresh PCM. */
+        uint64_t began=stream_ticks();
+        attempt=s.retriesRx;
+        enum Phase result;
+        r->recovering=true;
+        remote_begin(r->channel);
+        do{
+            ++attempt;
+            log_event("RX_RETRY ch=%u attempt=%u rec=%u",r->channel,attempt,rec_capturing());
+            result=stream_reselect(r->channel);
+            log_event("RX_TUNE ch=%u attempt=%u result=%u locked=%u elapsed_ms=%u",
+                      r->channel,attempt,(unsigned)result,result==DONE,msec(stream_ticks()-began));
+        }while(result==NO_LOCK && attempt<2 && !stream_interrupted());
+        r->recovering=false;
+        if(result==DONE && !stream_interrupted()){
+            avsync_end();switched=true;
+            goto restart_channel;
+        }
+        log_event("RX_FAILED ch=%u attempt=%u reason=%s",r->channel,attempt,
+                  stream_interrupted()?"CANCEL":result==NO_LOCK?"NO_LOCK":"IO");
+        s.error="RX";
+        reason=stream_interrupted()?PLAY_STOP:result==NO_LOCK?PLAY_NO_LOCK:PLAY_ERROR;
+    }
     if(reason==PLAY_CHANGE && (guide_busy() || guide_fault())){s.error="GUIDE";reason=PLAY_ERROR;}
-    rec_finish(reason==PLAY_CHANGE?"RETUNE":reason==PLAY_STOP?"STOP":"ERROR");
+    rec_finish(reason==PLAY_CHANGE?"RETUNE":reason==PLAY_STOP?"STOP":reason==PLAY_NO_LOCK?"NO_LOCK":"ERROR");
     timer_result(r->channel);
     avsync_end();
     unsigned avg10=elapsed?(unsigned)((uint64_t)s.frames*10u*LIVE_TPS/elapsed):0;
@@ -632,9 +704,9 @@ enum PlayerExit play_channel(Report *r,unsigned *next,bool switched) {
               r->channel,usec(s.maxV),s.vAt,usec(s.maxA),s.aAt,s.delayedV,s.delayedA,s.restarts,s.catchups,s.marks);
     log_event("PLAY_END reason=%s ch=%u ms=%u frames=%u picture=%u audio_blocks=%u "
               "active=%u av_seen=%u out=%u resync=%u gain_changes=%u next=%u error=%s",
-              reason==PLAY_STOP?"STOP":reason==PLAY_CHANGE?"RETUNE":reason==PLAY_TIMING?"CLOCK":"IO",
+              reason==PLAY_STOP?"STOP":reason==PLAY_CHANGE?"RETUNE":reason==PLAY_TIMING?"CLOCK":reason==PLAY_NO_LOCK?"NO_LOCK":"IO",
               r->channel,msec(elapsed),s.frames,s.detail,s.blockCount,s.active,
               (unsigned)(s.detail>0 && s.active>0),r->speakers,s.restarts,s.gainChanges,*next,
-              reason==PLAY_TIMING?"CLOCK":reason!=PLAY_ERROR?"NONE":s.error?s.error:"IO");
+              reason==PLAY_TIMING?"CLOCK":reason==PLAY_NO_LOCK?"NO_LOCK":reason!=PLAY_ERROR?"NONE":s.error?s.error:"IO");
     return reason;
 }

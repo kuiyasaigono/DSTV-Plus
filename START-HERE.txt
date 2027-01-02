@@ -1,20 +1,21 @@
-DSTV+ 1.21  公開版
+DSTV+ 1.24  公開版
 
-旧公開版1.17の AV117.BIN が本体SDにある場合は、手順4から始められます。
+旧公開版1.17または1.21の AV117.BIN が本体SDにある場合は、手順4から始められます。
 
 1. ZIPの中身をすべて展開します。Python 3.12を推奨します。
 2. 自分のDSテレビの .nds（UNSJ01 rev.0）を Prepare.cmd にドロップします。
    Pillow と NumPy がない場合は、Yでこのフォルダー専用に導入できます。
 3. 完了したら、SDフォルダーの中にできた DSTV を本体SDの一番上にコピーします。
    確認するファイルは SD:/DSTV/AV117.BIN です。ROMをコピーする必要はありません。
-4. DSTV-Plus-v1.21-public.cia を本体SDにコピーし、FBIなどでインストールします。
+4. DSTV-Plus-v1.24-public.cia を本体SDにコピーし、FBIなどでインストールします。
 5. 本体の電源が切れた状態で純正のDSテレビを挿入します。
    HOMEメニューの「DSTV+」を起動し、起動画面でXを押して受信地域を選択します。
 
 予約録画は試験機能です。登録時に「放送」「本体」と、開始までの時間を確認してください。
 予約待機中は本体を開き、このアプリを起動しておいてください。
 
+録画再生は待機中のＹ、字幕の切替は再生中のＲ、ＴＶやんは再生中のSELECTです。
 CIAだけでは起動できません。個人用のAV117.BINは手元で保管してください。
 操作はguide.txt、詳細はREADME.mdを参照してください。
 
-https://github.com/kuiyasaigono/DSTV-Plus/releases/tag/v1.21
+https://github.com/kuiyasaigono/DSTV-Plus/tree/downloads-v1.24

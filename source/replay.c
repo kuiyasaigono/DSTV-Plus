@@ -15,11 +15,15 @@
 #define RECDIR "sd:/DSTVREC"
 #endif
 enum { CELLS=32, PREP=8, AHEAD=13, NS=3200, AUDIO=12800, MINIMUM=13312, YUV=55296, RGB=73728,
-       MAX=18000, PERIOD=AUDIO_PERIOD*2, OLD_WAIT=13 };
+       MAX=18000, PERIOD=AUDIO_PERIOD*2, OLD_WAIT=13, FRAMES=AHEAD+1 };
 _Static_assert(AHEAD+OLD_WAIT+2<CELLS,"separate output from queued sound");
 typedef struct {
  uint32_t left[CELLS][NS/2],right[CELLS][NS/2];
- uint32_t images[CELLS][RGB/4];
+ /* The PCM ring must absorb OLD_WAIT. Video only needs the visible
+  * frame plus lookahead. A hold references the same image slot. */
+ uint32_t images[FRAMES][RGB/4];
+ uint8_t ref[CELLS];
+ TVText cue[CELLS];
  uint32_t offsets[MAX+1];
  uint8_t data[MINIMUM+RGB];
 } Buffer;
@@ -29,6 +33,8 @@ static Replay r;
 static unsigned length,limit,origin,loaded,first,leadSlots,retired,shown;
 static char record[64];
 static unsigned seeks,pauses,reads,draws,worstDecode;
+static unsigned writeImage,lastImage,holds;
+_Static_assert(PREP<=AHEAD && FRAMES>AHEAD,"video queue");
 static unsigned u32(const uint8_t *p){
  return p[0]|(p[1]<<8)|(p[2]<<16)|((unsigned)p[3]<<24);
 }
@@ -64,7 +70,7 @@ static void list_log(unsigned count,const unsigned *ids){
  char path[64];lastMovieLog=0;
  if(!new_log("RL",path))return;
  FILE *f=fopen(path,"ab");if(!f)return;
- fprintf(f,"DSTV+ 1.21 REPLAY_LIST count=%u error=%d newest=%u\n",count,listError,count?ids[0]:0);
+ fprintf(f,"DSTV+ 1.24 REPLAY_LIST count=%u error=%d newest=%u\n",count,listError,count?ids[0]:0);
  fclose(f);
 }
 unsigned movies(unsigned **out){
@@ -178,9 +184,25 @@ static bool packet(unsigned i,int audio,int video){
  if(memcmp(p,r.old?"00db":"00dc",4)||u32(p+4)!=bytes||memcmp(p+8+bytes,"01wb",4)
   ||u32(p+12+bytes)!=AUDIO||memcmp(p+16+bytes+AUDIO,"JUNK",4)||u32(p+20+bytes+AUDIO)!=488)return false;
  if(video>=0){
-  if(!bytes)memcpy(buf->images[video],buf->images[(video+CELLS-1)%CELLS],RGB);
-  else if(r.old)old_pixels(buf->images[video],p+8);
-  else pixels420(buf->images[video],p+8);
+  if(bytes){
+   writeImage=(writeImage+1)%FRAMES;
+   if(r.old)old_pixels(buf->images[writeImage],p+8);
+   else pixels420(buf->images[writeImage],p+8);
+  }
+  buf->ref[video]=writeImage;
+  /* Optional padding from 1.23. Treat damaged or foreign fields as an
+   * old clip. The reader never depends on a .txt sidecar or live guide. */
+  TVText *c=buf->cue+video;
+  const uint8_t *meta=p+24+bytes+AUDIO;
+  memset(c,0,8);c->genre=12;c->minor=16;
+  if(!memcmp(meta,"TV23",4)){
+   unsigned n=meta[8];
+   if(n<=90 && meta[9]<=30 && meta[10]<=30 && meta[11]<=30 &&
+      n==(unsigned)meta[9]+meta[10]+meta[11] && meta[6]<=12 && meta[7]<=16){
+    memcpy(c,meta+4,8+2*n);
+    ++r.snapshots;
+   }
+  }
  }
  if(audio>=0){
   const uint32_t *src=(const uint32_t *)(const void *)(p+16+bytes);
@@ -200,7 +222,23 @@ static bool refill(void){
  if(k+origin>=r.n)return true;
  return packet(origin+k,(k+leadSlots)%CELLS,k%CELLS);
 }
+static void present(unsigned slot,bool reset){
+ unsigned id=buf->ref[slot];
+ const uint32_t *p=buf->images[id];
+ const TVText *cue=buf->cue+slot;
+ bool change=replay_room_frame(p,cue,r.ch,reset);
+ if(cue->genre<12)++r.knownGenre;
+ if(cue->count){
+  ++r.ccFrames;
+  if(change)++r.ccPages;
+  if(r.ccOn)++r.ccShown;
+ }
+ if(reset || id!=lastImage || (r.ccOn && change)){replay_picture(p,r.ccOn);++draws;}
+ else ++holds;
+ lastImage=id;
+}
 static bool prime(unsigned pos){
+ writeImage=FRAMES-1;
  origin=pos;limit=r.n+leadSlots-pos;retired=loaded=0;shown=~0u;
  memset(buf->left,0,sizeof(buf->left));memset(buf->right,0,sizeof(buf->right));
  pcm_commit(buf->left,sizeof(buf->left));pcm_commit(buf->right,sizeof(buf->right));
@@ -225,10 +263,16 @@ static void note(bool begin,int reason){
  if(!r.log && begin)r.log=new_log("RP",record);
  if(!r.log)return;
  FILE *f=fopen(record,"ab");if(!f){r.log=0;return;}
- if(begin)fprintf(f,"DSTV+ 1.21 REPLAY_OPEN file=R%06u.AVI format=%s ch=%u n=%u hold=%u delay_ms=%u extra=%u\n",
+ if(begin)fprintf(f,"DSTV+ 1.24 REPLAY_OPEN file=R%06u.AVI format=%s ch=%u n=%u hold=%u delay_ms=%u extra=%u\n",
     r.num,r.old?"RGB555":"I420",r.ch,r.n,r.held,r.delay,leadSlots);
- else fprintf(f,"REPLAY_END result=%d pos=%u slots=%u rebuffer=%u skip=%u read_max_us=%u decode_max_us=%u reads=%u draws=%u pause=%u seek=%u\n",
+ else {
+  fprintf(f,"REPLAY_TVYAN opens=%u scene_changes=%u word_hits=%u genre_lines=%u native_lines=%u snapshots=%u hold_reuse=%u frame_slots=%u buffer_bytes=%u\n",
+      r.visits,r.scene,r.captions,r.genre,r.quotes,r.snapshots,holds,FRAMES,(unsigned)sizeof(Buffer));
+  fprintf(f,"REPLAY_CC frames=%u pages=%u visible=%u toggles=%u enabled=%u genre_frames=%u match_pages=%u\n",
+          r.ccFrames,r.ccPages,r.ccShown,r.ccSwitch,(unsigned)r.ccOn,r.knownGenre,r.matched);
+  fprintf(f,"REPLAY_END result=%d pos=%u slots=%u rebuffer=%u skip=%u read_max_us=%u decode_max_us=%u reads=%u draws=%u pause=%u seek=%u\n",
     reason,r.position,r.n,r.restarts,r.skipped,r.ioMax,worstDecode,reads,draws,pauses,seeks);
+ }
  if(fclose(f))r.log=0;
 }
 static unsigned level(void){return r.mute?0:r.gain*192;}
@@ -241,7 +285,7 @@ static int loop(void){
    if(pcm_check())pcm_stop();
    r.loading=true;replay_screen(&r);
    if(!prime(r.position))return -3;
-   replay_picture(buf->images[0]);++draws;shown=0;
+   present(0,true);shown=0;
    r.loading=false;replay_screen(&r);
    if(!r.pause){
     base=stream_ticks();
@@ -258,7 +302,12 @@ static int loop(void){
      key==RB_FWD?r.position+149:(key-RB_SEEK)*(r.n-1)/180;
    r.position=p>=r.n?r.n-1:p;restart=true;continue;
   }
-  if(key){
+  if(key==RB_CC){
+   r.ccOn=!r.ccOn;++r.ccSwitch;
+   replay_picture(buf->images[lastImage],r.ccOn);
+   draw=true;
+  }else if(key==RB_DRAW)draw=true;
+  else if(key){
    if(key==RB_LOUD){if(r.gain<8)++r.gain;r.mute=false;}
    if(key==RB_SOFT && r.gain)--r.gain;
    if(key==RB_MUTE)r.mute=!r.mute;
@@ -279,7 +328,7 @@ static int loop(void){
     shown=i;
     if(i+origin<r.n){
      r.position=origin+i;
-     replay_picture(buf->images[i%CELLS]);++draws;
+     present(i%CELLS,false);
     }
     if(r.position>=last+8)draw=true;
    }
@@ -291,14 +340,14 @@ static int loop(void){
  }
 }
 int replay(unsigned num){
- r=(Replay){.num=num,.gain=3,.loading=true};
+ r=(Replay){.num=num,.gain=3,.loading=true,.ccOn=true};
  Movie m;
  int result=-1;
- seeks=pauses=reads=draws=worstDecode=0;leadSlots=0;pcm_boot();rec_release();
+ holds=seeks=pauses=reads=draws=worstDecode=0;leadSlots=0;pcm_boot();rec_release();
  r.log=new_log("RP",record);
  if(r.log){
   FILE *trace=fopen(record,"ab");
-  if(trace){fprintf(trace,"DSTV+ 1.21 REPLAY_SELECT file=R%06u.AVI\n",num);fclose(trace);}
+  if(trace){fprintf(trace,"DSTV+ 1.24 REPLAY_SELECT file=R%06u.AVI\n",num);fclose(trace);}
  }
  bool opened=false;
  if(!start_clock())result=-5;
@@ -311,6 +360,7 @@ int replay(unsigned num){
     note(true,0);opened=true;
     result=loop();
     if(pcm_check())pcm_stop();
+    replay_room_end(&r);
    }
    free(buf);buf=NULL;
   }

@@ -43,6 +43,19 @@ static Receiver cc;
 static unsigned placement,preferred;
 static uint16_t currentGlyphs[ROWS*CELLS];
 static unsigned currentCount;
+static uint8_t rowLength[ROWS];
+static bool receiving(void){return placement!=CC_OFF || rec_capturing();}
+void cc_snapshot(TVText *out){
+    const Programme *p=station(cc.channel)->programme;
+    out->event=p->valid?(uint16_t)p->id:0;
+    out->genre=p->valid && p->genre<12?p->genre:12;
+    out->minor=p->valid && p->subPlusOne && p->subPlusOne<=16?p->subPlusOne-1:16;
+    out->count=currentCount;
+    if(currentCount){
+        memcpy(out->rows,rowLength,ROWS);
+        memcpy(out->text,currentGlyphs,currentCount*2);
+    }else memset(out->rows,0,ROWS);
+}
 /* Only the caption actually on screen is visible to the companion.
  * Downloaded bitmaps have no safe textual equivalent. */
 const uint16_t *cc_glyphs(unsigned *len){
@@ -59,8 +72,7 @@ static unsigned u24(const uint8_t *p){return (p[0]<<16)|(p[1]<<8)|p[2];}
 static unsigned u16(const uint8_t *p){return (p[0]<<8)|p[1];}
 static unsigned sample16(const uint32_t *p,unsigned n){return (p[n>>1]>>(16*(n&1)))&65535;}
 static unsigned at(unsigned i){return (cc.head+i)%MAXQ;}
-void cc_reset(void) {
-    placement=preferred;
+static void init_ink(void) {
     for(unsigned i=0;i<8;i++)for(unsigned n=0;n<4;n++) {
         unsigned c=0x8000;
         for(unsigned b=0;b<15;b+=5) {
@@ -70,6 +82,7 @@ void cc_reset(void) {
         ink[i][n]=(uint16_t)c;
     }
 }
+void cc_reset(void) {placement=preferred;init_ink();}
 void cc_begin(unsigned channel) {
     memset(&cc,0,sizeof(cc));currentCount=0;
     cc.channel=channel;
@@ -88,8 +101,10 @@ void cc_change(void) {
     ++cc.revision;
     if(placement==CC_OFF) {
         cc.lines=0;
-        cc.count=0;
-        cc.haveSig=false;
+        if(!rec_capturing()){
+            currentCount=cc.count=0;
+            cc.haveSig=false;
+        }
     }
     log_event("CC_MODE ch=%u screen=%u shown=%u",cc.channel,placement,cc.draws);
 }
@@ -97,8 +112,9 @@ void cc_change(void) {
 /* The first video sector carries repeated RGB555 samples. Look for
  * the sync pulse, 8 flags and a 32-bit little-bit-order video clock.
  * Reject incomplete groups and use arrival timing when unavailable. */
+/* The capture watchdog also needs the video timebase with text hidden. */
+uint64_t cc_last_clock(void){return cc.clockSteps?cc.lastPts:0;}
 void cc_video(const uint32_t *h) {
-    if(placement==CC_OFF)return;
     unsigned p=0;
     while(p<47 && (sample16(h,p)&31u)<8)++p;
     unsigned w=(p+1)/8;
@@ -164,11 +180,9 @@ void cc_lower_blit(uint16_t *dest){
     for(unsigned j=0;j<cc_rows();j++)
         memcpy(dest+j*256,lowerCanvas+j*192,384);
 }
-static void raster(const Page *pg) {
-    unsigned rows=0;
-    for(unsigned r=0;r<ROWS;r++)if(pg->count[r])++rows;
-    cc.lines=rows;currentCount=0;
-    if(!rows){++cc.clears;return;}
+/* Live and replay never use the shared strip simultaneously. Replay
+ * deliberately leaves the receiver state and placement alone. */
+static void paint_page(const Page *pg,unsigned rows,bool live){
     for(unsigned i=0;i<rows*HEIGHT*128;i++)canvas[i]=0x98419841u;
     unsigned y=1;
     for(unsigned r=0;r<ROWS;r++) {
@@ -176,7 +190,6 @@ static void raster(const Page *pg) {
         unsigned x=128-pg->width[r]*4;
         for(unsigned n=0;n<pg->count[r];n++) {
             Cell g=pg->cells[r][n];
-            currentGlyphs[currentCount++]=g.glyph;
             unsigned width=g.half?8:16;
             const uint16_t *pal=ink[g.color&7];
             for(unsigned j=0;j<16;j++) {
@@ -199,13 +212,59 @@ static void raster(const Page *pg) {
             }
             x+=width;
         }
-        lower_row(y-1,pg->width[r]>24);
+        if(live)lower_row(y-1,pg->width[r]>24);
         y+=HEIGHT;
     }
+}
+
+unsigned cc_replay_strip(const TVText *text) {
+    if(!text->count)return 0;
+    if(!ink[7][3])init_ink();
+    Page page={0};
+    unsigned pos=0,rows=0;
+    for(unsigned r=0;r<ROWS;r++){
+        unsigned n=text->rows[r];
+        if(!n)continue;
+        if(n>CELLS || pos+n>text->count || pos+n>90)return 0;
+        page.count[r]=n;
+        /* TV23 stores row breaks, not downloadable fonts or styles.
+         * Prefer full cells for Japanese. Fit even long half-width rows. */
+        unsigned wide=CELLS-n;
+        for(unsigned i=0;i<n;i++){
+            unsigned id=text->text[pos++];
+            if(id>=GLYPHS_JP)id=95; /* white square */
+            bool half=id<95 || !wide;
+            if(!half)--wide;
+            page.cells[r][i]=(Cell){id,7,half};
+            page.width[r]+=half?1:2;
+        }
+        ++rows;
+    }
+    if(pos!=text->count)return 0;
+    paint_page(&page,rows,false);
+    return rows*HEIGHT;
+}
+
+static void raster(const Page *pg) {
+    unsigned rows=0;
+    for(unsigned r=0;r<ROWS;r++)if(pg->count[r])++rows;
+    currentCount=0;
+    for(unsigned r=0;r<ROWS;r++){
+        rowLength[r]=pg->count[r];
+        for(unsigned n=0;n<pg->count[r];n++)currentGlyphs[currentCount++]=pg->cells[r][n].glyph;
+    }
+    cc.lines=placement==CC_OFF?0:rows;
+    if(!rows){++cc.clears;return;}
+    if(placement==CC_OFF)return;
+    paint_page(pg,rows,true);
     ++cc.draws;
 }
 void cc_present(void) {
-    if(placement==CC_OFF || (!cc.count && !cc.lines))return;
+    if(!receiving()){
+        if(currentCount || cc.count || cc.haveSig){currentCount=cc.count=0;cc.haveSig=false;}
+        return;
+    }
+    if(!cc.count && !currentCount)return;
     uint64_t now=stream_ticks();
     const Page *show=NULL;
     while(cc.count) {
@@ -221,12 +280,12 @@ void cc_present(void) {
         raster(show);
         unsigned cost=micros(stream_ticks()-now);
         if(cost>cc.rasterUs)cc.rasterUs=cost;
-        ++cc.revision;
+        if(placement!=CC_OFF)++cc.revision;
         cc.expiry=now+12u*LIVE_TPS;
-    } else if(cc.lines && now>=cc.expiry && !cc.count) {
-        cc.lines=0;
+    } else if(currentCount && now>=cc.expiry && !cc.count) {
+        cc.lines=currentCount=0;
         ++cc.clears;
-        ++cc.revision;
+        if(placement!=CC_OFF)++cc.revision;
     }
 }
 
@@ -425,7 +484,7 @@ bool cc_idle(void){return cc.state==IDLE && !guide_busy();}
 static void complete_reply(void) {
     if(cc.code==BEGIN_WORD && cc.size<=MAX_PACKET) {
         ++cc.ok;cc.bytes+=cc.size;
-        if(placement!=CC_OFF && !decode((const uint8_t*)cc.packet,cc.size)) {
+        if(receiving() && !decode((const uint8_t*)cc.packet,cc.size)) {
             ++cc.malformed;
             if(cc.malformed<=2)log_event("CC_PARSE ch=%u size=%u status=%02X",cc.channel,cc.size,cc.ack);
         }
@@ -440,7 +499,7 @@ static void complete_reply(void) {
 static void step_link(bool permit_request,uint64_t now) {
     uint32_t n,v;
     if(cc.state==IDLE) {
-        if(!permit_request || placement==CC_OFF || now<cc.next)return;
+        if(!permit_request || !receiving() || now<cc.next)return;
         if(!cc_count(&n)){disable_link(1);return;}
         if(n) {disable_link(3);return;}
         if(!cc_request()){disable_link(1);return;}
@@ -497,7 +556,7 @@ void cc_service(bool permit_request) {
         if(guide_fault()){disable_link(5);return;}
         if(guide_busy())return;
     }
-    if(cc.state==DISABLED || (cc.state==IDLE && (!permit_request || placement==CC_OFF)))return;
+    if(cc.state==DISABLED || (cc.state==IDLE && (!permit_request || !receiving())))return;
     uint64_t t=stream_ticks();
     step_link(permit_request,t);
     unsigned cost=micros(stream_ticks()-t);

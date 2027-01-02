@@ -12,10 +12,13 @@ typedef struct {
 void rec_init(void);
 void rec_release(void);
 void rec_channel(unsigned channel);
-void rec_toggle(void);
-bool rec_timer_start(void);
+void rec_toggle(bool startButton);
+bool rec_timer_start(unsigned timerId);
 bool rec_timer_stop(void);
 bool rec_busy(void);
+bool rec_capturing(void);
+bool rec_filter_window(void);
+void rec_discontinuity(void);
 void rec_audio(const uint32_t *l,const uint32_t *r);
 void rec_video(const uint32_t *frame);
 void rec_poll(void);

@@ -122,7 +122,7 @@ void boot_frame(unsigned frame){
  mid(128,126,WHITE,localities[areaID].name);
  mid(128,146,MINT,"Ａ 進む   Ｘ 地域   Ｙ 再生");
  mid(128,165,WHITE,autoGuide?"番組表を自動取得   Ｂ 省略":"Ｌ 全局取得   Ｂ スキップ");
- mid(128,11,GRAY,"DSTV+ 1.21    公開版");
+ mid(128,11,GRAY,"DSTV+ 1.24    公開版");
  publish(bottom);
 }
 static void game_help(void){

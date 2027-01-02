@@ -14,7 +14,7 @@ typedef struct {
     unsigned videos, audios, rounds;
     unsigned found, scanned, previewCh, goal;
     unsigned seconds, fps10, picture, resync, speakers;
-    bool saved;
+    bool saved,recovering;
     const char *stage;
 } Report;
 void render(const Report *r);

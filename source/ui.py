@@ -94,7 +94,7 @@ import skin,json
 defs.append('static const char *const statusText[][2]={'+','.join('{'+json.dumps(t,ensure_ascii=False)+','+json.dumps(d,ensure_ascii=False)+'}' for t,d,c in states)+'};')
 skin.generate(out,defs,font)
 defs.append(f'#define NUM_STATES {len(states)}')
-from capfont import atlas
+from capfont import atlas,unicode_table
 if len(out)%4:out.extend(bytes(2))
 # Identical glyphs (including undefined JIS positions) share one tile.
 raw=atlas()
@@ -109,8 +109,9 @@ glyphs=list(unique)
 assert all(glyphs[struct.unpack_from('<H',out,len(out)-size//32+k//32)[0]]==raw[k:k+64] for k in range(0,size,64))
 defs.append(f'#define JP_ATLAS {len(out)//2}')
 out.extend(b''.join(unique))
+defs.append(f'#define JP_UNICODE {len(out)//2}')
+out.extend(unicode_table())
 out.extend(raw[size:])
 print('caption glyphs',len(unique),'bytes saved',size-64*len(unique)-size//32)
 dst.write_bytes(out)
 Path('ui.h').write_text('\n'.join(defs)+'\n',encoding='utf8')
-

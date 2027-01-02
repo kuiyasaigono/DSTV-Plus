@@ -32,9 +32,7 @@ try {
         Invoke-DstvBuild $gcc ($unitCpu+@('-D__NDS__','-DARM9',"-I$calico/include","-I$libnds/include",'-I.',$opt,'-fdata-sections','-ffunction-sections','-Wall','-Wextra','-Werror','-c',"../source/$unit.c",'-o',"$unit.o"))
     }
     Invoke-DstvBuild $gcc ($cpu+@("-L$calico/lib","-L$libnds/lib","-specs=$calico/share/ds9.specs",'-o','logger.elf','main.o','diag.o','slot.o','player.o','audio.o','captions.o','avsync.o','record.o','schedule.o','guide.o','replay.o','caption.o','-lfat','-lnds9','-lcalico_ds9'))
-    Invoke-DstvBuild $ndstool @('-c','DSTV-Plus.srl','-9','logger.elf','-7',"$calico/bin/ds7_maine.elf",'-b','icon.bmp','DSTV+;Live TV 1.21;Homebrew','-g','HV8J','00','DSTVPLUS','21','-u','00030004','-z','80040000','-a','00000128')
+    Invoke-DstvBuild $ndstool @('-c','DSTV-Plus.srl','-9','logger.elf','-7',"$calico/bin/ds7_maine.elf",'-b','icon.bmp','DSTV+;Live TV 1.24;Homebrew','-g','HV8J','00','DSTVPLUS','24','-u','00030004','-z','80040000','-a','00000128')
     Invoke-DstvBuild $maker @('-f','cia','-srl','DSTV-Plus.srl','-o','DSTV-Plus.cia','-target','t')
     Get-FileHash -Algorithm SHA256 -LiteralPath 'DSTV-Plus.cia'
 } finally { Pop-Location }
-
-

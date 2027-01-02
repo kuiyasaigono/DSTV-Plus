@@ -146,9 +146,13 @@ void timer_io(void){stagedOK=write_snapshot(&staged,stagedIndex);}
 static void log_slot(unsigned i,int64_t now){
     Booking b=book.slot[i];
     if(!b.ch)return;
-    log_event("TIMER_PLAN id=%u ch=%u clock=%s offset_s=%ld rtc=%lu start_rtc=%lu wait_s=%ld duration_s=%lu",
+    time_t at=b.start+timer_offset(b.clock);
+    struct tm wall={0};localtime_r(&at,&wall);
+    log_event("TIMER_PLAN id=%u ch=%u clock=%s offset_s=%ld rtc=%lu start_rtc=%lu wait_s=%ld duration_s=%lu "
+              "end_rtc=%lu scheduled=%04d-%02d-%02dT%02d:%02d",
               i+1,(unsigned)b.ch,b.clock?"TV":"RTC",(long)timer_offset(b.clock),
-              (unsigned long)now,(unsigned long)b.start,(long)(b.start-now),(unsigned long)(b.end-b.start));
+              (unsigned long)now,(unsigned long)b.start,(long)(b.start-now),(unsigned long)(b.end-b.start),
+              (unsigned long)b.end,wall.tm_year+1900,wall.tm_mon+1,wall.tm_mday,wall.tm_hour,wall.tm_min);
 }
 void timer_log_plan(void){
     if(timer_next()<0)return;
@@ -264,8 +268,10 @@ int timer_service(unsigned ch,bool primed,uint64_t tick){
         return (int)b.ch;
     }
     if(now<b.start || !primed)return 0;
-    running=rec_timer_start();
-    log_event("TIMER_BEGIN id=%d ch=%u late_s=%ld remaining_s=%ld ok=%u",i+1,ch,(long)(now-b.start),(long)(b.end-now),running);
+    running=rec_timer_start((unsigned)i+1);
+    log_event("TIMER_BEGIN id=%d ch=%u late_s=%ld remaining_s=%ld ok=%u clock=%s rtc=%lu start_rtc=%lu end_rtc=%lu",
+              i+1,ch,(long)(now-b.start),(long)(b.end-now),running,b.clock?"TV":"RTC",
+              (unsigned long)now,(unsigned long)b.start,(unsigned long)b.end);
     if(!running)discard(i,T_FAILURE);
     return 0;
 }

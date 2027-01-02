@@ -52,6 +52,7 @@ enum { ROOM_BASE=76, START_AT=ROOM_BASE+85, LIGHTS=START_AT+150,
        WALK_IN=LIGHTS+40, JINGLE=ROOM_BASE+336 };
 static unsigned roomMode,doorSounds,leaving;
 static void yan_enter(void){
+ returnRoom=TOOLS_PAGE;
  friendStart=stream_ticks();words_reset();previewUntil=0;
  memset(&room,0,sizeof room);room.held=room.old=-1;
  room.catX=room.catTo=203;room.scene=sceneChanges;
@@ -85,7 +86,7 @@ static void finish_entry(unsigned t,bool skipped){
 }
 static void finish_exit(void){
  roomMode=YAN_ACTIVE;room.held=-1;room.raised=false;room.walking=false;
- page=TOOLS_PAGE;transition=pulse=0;++revision;
+ page=returnRoom;transition=pulse=0;++revision;
 }
 static void leave_room(void){
  if(roomMode==YAN_EXIT){finish_exit();return;}
@@ -317,7 +318,10 @@ static void yan_idle(int i,unsigned t){
  pose_at(i,p,t,p==1?143:p==73?378:acts[p].period);
 }
 static void yan_events(unsigned t){
- if(live){
+ if(clipFrame){
+  yan_listen(t);
+  speak_topic(t,clipText.genre,clipText.minor,clipText.event);
+ }else if(live){
   yan_listen(t);
   const Programme *p=station(selected)->programme;
   speak_topic(t,p->valid?p->genre:12,p->valid && p->subPlusOne?p->subPlusOne-1:16,p->valid?p->id:0);
@@ -335,7 +339,7 @@ static void yan_events(unsigned t){
    else {pose_at(i,6,t,0);say(i,"ちょっと休憩",t,103);}
   }
  }
- if(live && sceneChanges!=room.scene){
+ if((live || clipFrame) && sceneChanges!=room.scene){
   room.scene=sceneChanges;
   if(t>=room.afterCut && room.held<0 && room.sayEnd<=t){
    int i=dice(people);
@@ -350,7 +354,7 @@ static void yan_events(unsigned t){
  }
 }
 static void room_tv(unsigned t,bool show){
- bool ok=show && live && littleTV[0][0];
+ bool ok=show && (live || clipFrame) && littleTV[0][0];
  yan_art(ok?25:26,t,128,96);
  fillbox(124,16,8,16,BLACK);
  if(ok){
@@ -503,6 +507,10 @@ static void friend_screen(void){
   char topLine[68];
   if(t<previewUntil){
    snprintf(topLine,sizeof topLine,"＜  純正の台詞  %03u / %u  ＞",archiveAt,NO_LINES);
+  }else if(clipFrame){
+   snprintf(topLine,sizeof topLine,"＜ 台詞   %s %02u:%02u   台詞 ＞",clipPaused?"一時停止":"再生",clipSeconds/60,clipSeconds%60);
+  }else if(live && rec_capturing()){
+   snprintf(topLine,sizeof topLine,"＜ 台詞   ●録画中  %u人   台詞 ＞",people);
   }else snprintf(topLine,sizeof topLine,"＜ 台詞   ＴＶやん %u人   台詞 ＞",people);
   mid(128,2,0xc631,topLine);
   static const int center[]={29,92,155,204,238};
